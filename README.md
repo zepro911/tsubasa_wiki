@@ -71,7 +71,7 @@ tsubasa
 | **Linux 内核网络调优** | 写入 `/etc/sysctl.d/99-tsubasa.conf` | 将 `net.core.rmem_max` / `wmem_max` 提升至 **8MB**（避免 Linux 默认 208KB 缓冲在大带宽突发下丢包），并自动开启 **fq + BBR** 加速出站 TCP。 |
 | **安全凭证隔离** | 强随机密码存于 `/etc/tsubasa/tun.env` (`600`) | 密码不出现在 `ps` 进程列表中，也不明文写在 `exit.toml` 中，分享配置更安全。 |
 | **零中断内核升级** | 原子替换 + `-check` 预检 + `SIGHUP` 热重载 | 升级前自动校验 SHA256 与配置兼容性（失败自动回滚）；通过 `systemctl reload tsubasa-tun` 平滑交接内核，**不断开客户端现有 TCP 连接**。 |
-| **双栈 IPv6 自动适配** | 自动探测公网 IPv6 | 具备公网 IPv6 的服务器可一键开启 `10.9.0.1/24,fd09::1/64` 双栈隧道。 |
+| **IP 协议自由切换 (`--ip-mode` / `tsubasa ip`)** | 安装可选、装后免重装随时切换 | 支持 **仅 IPv4（默认推荐）**、**IPv4+IPv6 双栈**、**IPv6 优先接入** 三种模式。纯 IPv4 模式通过 systemd 进程级 `RestrictAddressFamilies=~AF_INET6` 强制 `tsubasa-tun`（含 `streams` 纯 Go 解析器）全部走 IPv4，彻底避免双栈 VPS 优先走 IPv6 导致的送中或流媒体/AI 风控，且**不影响宿主机自身 IPv6**。 |
 | **一键导出客户端链接** | 调用官方 `tsubasa-tun -link` | 安装结束立即输出可直接粘贴进 `yamabiko` 面板的 `tsubasa://...` 链接及 `yamabiko.toml` 片段。 |
 
 ---
@@ -81,6 +81,14 @@ tsubasa
 支持通过参数进行全自动化定制（适合批量部署与 CI/CD）：
 
 ```bash
+# 仅安装/使用纯 IPv4（推荐，避免 IPv6 送中或风控）
+bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install -y --ip-mode ipv4
+
+# 已安装后免重装一键切换 IP 协议（ipv4 / dual / ipv6）
+tsubasa ip ipv4
+tsubasa ip dual
+tsubasa ip ipv6
+
 # 使用自定义域名、指定端口段与端口限速保护，静默安装
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install -y \
   --mode multiport \

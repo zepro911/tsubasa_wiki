@@ -30,7 +30,7 @@ set -euo pipefail
 # ------------------------------------------------------------------------------
 # 全局常量
 # ------------------------------------------------------------------------------
-readonly SCRIPT_VERSION="1.0.1"
+readonly SCRIPT_VERSION="1.1.0"
 readonly UPSTREAM_REPO="AFK-in-RL/tsubasa"
 readonly WIKI_REPO="zepro911/tsubasa_wiki"
 readonly WIKI_RAW_URL="https://raw.githubusercontent.com/${WIKI_REPO}/main/install.sh"
@@ -47,6 +47,8 @@ readonly META_FILE="${CONFIG_DIR}/wiki-install.meta"
 
 readonly SERVICE_NAME="tsubasa-tun"
 readonly SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+readonly SERVICE_DROPIN_DIR="/etc/systemd/system/${SERVICE_NAME}.service.d"
+readonly IP_DROPIN_FILE="${SERVICE_DROPIN_DIR}/ip-family.conf"
 readonly SYSCTL_FILE="/etc/sysctl.d/99-tsubasa.conf"
 readonly CONTROL_SOCK="/run/tsubasa-tun.sock"
 
@@ -54,15 +56,17 @@ readonly CONTROL_SOCK="/run/tsubasa-tun.sock"
 # 运行时选项 (可通过命令行参数或环境变量覆盖)
 # ------------------------------------------------------------------------------
 ACTION=""
+ACTION_ARG=""
 AUTO_YES=0
 KEEP_CONFIG=0
 OPT_MODE=""            # quic | multiport
+OPT_IP_MODE=""         # ipv4 | dual | ipv6
 OPT_PORT=""            # 例如 443 或 15300-15307
 OPT_SNI=""             # 例如 www.fastly.com:443
 OPT_PASSWORD=""
 OPT_HOST=""            # 服务器公网 IP 或域名
 OPT_MAX_RATE=""        # 例如 500M
-OPT_IPV6="auto"        # auto | on | off
+OPT_IPV6="auto"        # 兼容旧参数: auto | on | off
 OPT_C2C=0
 OPT_VERSION=""         # 指定版本号，例如 v313.05 或 313.05
 GH_PROXY="${GH_PROXY:-}"
@@ -198,13 +202,14 @@ gen_password() {
     fi
 }
 
-# 写元数据文件，供升级与导出链接复用
+# 写元数据文件，供升级、切换 IP 协议与导出链接复用
 save_meta() {
-    local host="$1" mode="$2" mirror="$3"
+    local host="$1" mode="$2" mirror="$3" ip_mode="${4:-${IP_MODE:-ipv4}}"
     mkdir -p "$CONFIG_DIR"
     cat >"$META_FILE" <<EOF
 SERVER_HOST='${host}'
 PRESET_MODE='${mode}'
+IP_MODE='${ip_mode}'
 GH_PROXY_SAVED='${mirror}'
 EOF
     chmod 600 "$META_FILE"
@@ -298,13 +303,75 @@ detect_public_ipv4() {
     printf '%s' "$ip"
 }
 
-has_public_ipv6() {
+detect_public_ipv6() {
     if ! ip -6 route show default 2>/dev/null | grep -q .; then
-        return 1
+        return 0
     fi
     local ip6=""
-    ip6="$(curl -6 -fsSL --connect-timeout 3 --max-time 4 "https://api6.ipify.org" 2>/dev/null | tr -d '[:space:]' || true)"
+    for url in "https://api6.ipify.org" "https://ipv6.icanhazip.com" "https://ifconfig.me/ip"; do
+        ip6="$(curl -6 -fsSL --connect-timeout 3 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$ip6" == *:* ]]; then
+            printf '%s' "$ip6"
+            return 0
+        fi
+    done
+    ip6="$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
+    [[ "$ip6" == *:* ]] && printf '%s' "$ip6"
+}
+
+has_public_ipv6() {
+    local ip6
+    ip6="$(detect_public_ipv6)"
     [[ "$ip6" == *:* ]]
+}
+
+# 格式化主机与端口（IPv6 地址自动加方括号）
+join_host_port() {
+    local h="${1#[}"
+    h="${h%]}"
+    local p="$2"
+    if [[ "$h" == *:* ]]; then
+        printf '[%s]:%s' "$h" "$p"
+    else
+        printf '%s:%s' "$h" "$p"
+    fi
+}
+
+# 读取当前生效的 IP 协议模式: ipv4 | dual | ipv6
+get_current_ip_mode() {
+    load_meta
+    if [[ -f "$IP_DROPIN_FILE" ]] && grep -q '~AF_INET6' "$IP_DROPIN_FILE" 2>/dev/null; then
+        echo "ipv4"
+        return 0
+    fi
+    if [[ "${IP_MODE:-}" == "ipv6" || "${IP_MODE:-}" == "dual" || "${IP_MODE:-}" == "ipv4" ]]; then
+        echo "$IP_MODE"
+        return 0
+    fi
+    if [[ -f "$CONFIG_FILE" ]] && grep -q 'fd09::' "$CONFIG_FILE" 2>/dev/null; then
+        echo "dual"
+    else
+        echo "ipv4"
+    fi
+}
+
+# 应用或移除 systemd 进程级 IP 协议限制（升级时不会被主 unit 覆盖，且不影响宿主机 IPv6）
+apply_ip_family_dropin() {
+    local ip_mode="$1"
+    if [[ "$ip_mode" == "ipv4" ]]; then
+        mkdir -p "$SERVICE_DROPIN_DIR"
+        cat >"$IP_DROPIN_FILE" <<'EOF'
+# 由 tsubasa_wiki 生成：仅对 tsubasa-tun 进程屏蔽 IPv6 套接字
+# 强制服务端接入与 streams 出站全部走 IPv4，不影响宿主机本身的 IPv6 网络
+[Service]
+RestrictAddressFamilies=~AF_INET6
+EOF
+        chmod 644 "$IP_DROPIN_FILE"
+    else
+        rm -f "$IP_DROPIN_FILE"
+        rmdir "$SERVICE_DROPIN_DIR" 2>/dev/null || true
+    fi
+    systemctl daemon-reload
 }
 
 # 检测 CPU 硬件加速指令集
@@ -702,31 +769,78 @@ EOF
         fi
     fi
 
-    # 5. 隧道 IPv6 双栈自动检测
+    # 5. 选择 IP 协议模式（ipv4 | dual | ipv6）
+    local detected_v4 detected_v6
+    detected_v4="$(detect_public_ipv4)"
+    detected_v6="$(detect_public_ipv6)"
+
+    local ip_mode="${OPT_IP_MODE}"
+    if [[ -z "$ip_mode" ]]; then
+        case "$OPT_IPV6" in
+            on|true|1)   ip_mode="dual" ;;
+            off|false|0) ip_mode="ipv4" ;;
+        esac
+    fi
+
+    if [[ -z "$ip_mode" ]]; then
+        local default_ip_choice="1"
+        [[ -z "$detected_v4" && -n "$detected_v6" ]] && default_ip_choice="3"
+        if is_interactive; then
+            cat >/dev/tty <<EOF
+
+请选择 IP 协议模式（本机检测: IPv4=${detected_v4:-无} | IPv6=${detected_v6:-无}）:
+  1) 仅 IPv4      (推荐：强制 tsubasa 接入与 streams 出站只走 IPv4，避免 IPv6 风控/送中，不影响宿主机 IPv6)
+  2) IPv4+IPv6双栈 (同时支持 v4/v6 接入与隧道双栈；双栈 VPS 访问外部双栈网站默认优先走 IPv6)
+  3) IPv6 优先接入 (生成公网 IPv6 订阅链接供客户端直连，同时开启隧道双栈出站)
+
+EOF
+            local ip_choice
+            ip_choice="$(prompt_input "请选择 IP 协议模式编号 (1 / 2 / 3)" "$default_ip_choice")"
+            case "$ip_choice" in
+                2|dual) ip_mode="dual" ;;
+                3|ipv6) ip_mode="ipv6" ;;
+                *)      ip_mode="ipv4" ;;
+            esac
+        else
+            [[ "$default_ip_choice" == "3" ]] && ip_mode="ipv6" || ip_mode="ipv4"
+        fi
+    fi
+
+    case "$ip_mode" in
+        ipv4|dual|ipv6) ;;
+        *) die "无效的 --ip-mode 值: ${ip_mode}（可选: ipv4 | dual | ipv6）。" ;;
+    esac
+
+    local listen_bind=":${listen_port}"
     local tun_addr="10.9.0.1/24"
-    local enable_v6=0
-    case "$OPT_IPV6" in
-        on|true|1)  enable_v6=1 ;;
-        off|false|0) enable_v6=0 ;;
-        *)
-            if has_public_ipv6; then
-                info "检测到服务器具备公网 IPv6 连接。"
-                if prompt_confirm "是否开启隧道 IPv4 + IPv6 双栈转发 (10.9.0.1/24,fd09::1/64)?" "Y"; then
-                    enable_v6=1
-                fi
+    local default_pub_host="${detected_v4}"
+    case "$ip_mode" in
+        ipv4)
+            listen_bind="0.0.0.0:${listen_port}"
+            tun_addr="10.9.0.1/24"
+            default_pub_host="${detected_v4}"
+            ;;
+        dual)
+            listen_bind=":${listen_port}"
+            tun_addr="10.9.0.1/24,fd09::1/64"
+            default_pub_host="${detected_v4:-$detected_v6}"
+            ;;
+        ipv6)
+            listen_bind=":${listen_port}"
+            tun_addr="10.9.0.1/24,fd09::1/64"
+            default_pub_host="${detected_v6:-$detected_v4}"
+            if [[ -z "$detected_v6" ]]; then
+                warn "未检测到公网 IPv6，请确认服务器已配置 IPv6 或稍后使用 tsubasa ip 切换。"
             fi
             ;;
     esac
-    if [[ "$enable_v6" -eq 1 ]]; then
-        tun_addr="10.9.0.1/24,fd09::1/64"
-    fi
 
     # 6. 密码生成或自定义
     local password="${OPT_PASSWORD}"
     if [[ -z "$password" ]]; then
         local default_pw=""
         if [[ -f "$ENV_FILE" ]]; then
-            default_pw="$(sed -n 's/^TSUBASA_PASSWORD=//p' "$ENV_FILE" | head -n 1 | tr -d "\"'")"
+            default_pw="$(read_env_password)"
         fi
         if [[ -z "$default_pw" || "$default_pw" == "change-me-to-a-long-random-secret" ]]; then
             default_pw="$(gen_password)"
@@ -744,9 +858,7 @@ EOF
     # 8. 检测对外连接地址（用于生成 yamabiko 订阅链接）
     local pub_ip="${OPT_HOST}"
     if [[ -z "$pub_ip" ]]; then
-        local detected_ip
-        detected_ip="$(detect_public_ipv4)"
-        pub_ip="$(prompt_input "客户端连接本机的公网 IP 或域名（用于生成订阅链接）" "${detected_ip}")"
+        pub_ip="$(prompt_input "客户端连接本机的公网 IP 或域名（用于生成订阅链接）" "${default_pub_host}")"
     fi
 
     # 9. 下载并安装官方最新版内核
@@ -773,7 +885,7 @@ EOF
 # 修改此文件后执行: systemctl reload tsubasa-tun (无感热重载，不断开现有连接)
 
 mode      = "server"
-listen    = ":${listen_port}"
+listen    = "${listen_bind}"
 transport = "auto"
 tun-addr  = "${tun_addr}"
 gateway   = true
@@ -803,7 +915,8 @@ EOF
     } >"$CONFIG_FILE"
     chmod 644 "$CONFIG_FILE"
 
-    save_meta "$pub_ip" "$preset" "$GH_PROXY"
+    apply_ip_family_dropin "$ip_mode"
+    save_meta "$pub_ip" "$preset" "$GH_PROXY" "$ip_mode"
 
     # 启动前使用官方内置 -check 严格自检配置
     info "正在使用 tsubasa-tun -check 验证配置..."
@@ -961,6 +1074,7 @@ do_uninstall() {
             fi
         fi
         rm -f "/etc/systemd/system/${svc}.service"
+        rm -rf "/etc/systemd/system/${svc}.service.d"
     done
 
     if has_cmd systemctl && [[ -d /run/systemd/system ]]; then
@@ -1035,9 +1149,11 @@ show_links() {
     fi
 
     section "yamabiko.toml 参考配置（可选，桌面端直接粘贴上方链接即可）"
+    local exit_addr
+    exit_addr="$(join_host_port "$host" "$port_first")"
     cat <<EOF
 password  = "${pw}"
-exits     = ["vps=${host}:${port_first}"]
+exits     = ["vps=${exit_addr}"]
 tun-addr  = "${client_tun}"
 transport = "faketcp-auto"
 paths     = 4
@@ -1059,6 +1175,147 @@ EOF
 [fec]
 enabled = true${v6_route}
 EOF
+
+    # 双栈模式下，如存在另一协议的公网地址，附带提示以便多路径并发或自由切换
+    local cur_ip_mode
+    cur_ip_mode="$(get_current_ip_mode)"
+    if [[ "$cur_ip_mode" == "dual" || "$cur_ip_mode" == "ipv6" ]]; then
+        local alt_v6 alt_v4
+        if [[ "$host" != *:* ]]; then
+            alt_v6="$(detect_public_ipv6)"
+            if [[ -n "$alt_v6" ]]; then
+                local v6_links=""
+                v6_links="$(TSUBASA_PASSWORD="$pw" "${INSTALL_BIN_DIR}/tsubasa-tun" -config "$CONFIG_FILE" -link "$alt_v6" 2>/dev/null || true)"
+                if [[ -n "$v6_links" ]]; then
+                    printf "\n${C_DIM}# 附：公网 IPv6 直连订阅链接（可选，或在上方链接后追加 &also=[%s]:%s 启用双栈并发）:${C_RESET}\n" "$alt_v6" "$port_first"
+                    printf "${C_CYAN}%s${C_RESET}\n" "$v6_links"
+                fi
+            fi
+        else
+            alt_v4="$(detect_public_ipv4)"
+            if [[ -n "$alt_v4" ]]; then
+                local v4_links=""
+                v4_links="$(TSUBASA_PASSWORD="$pw" "${INSTALL_BIN_DIR}/tsubasa-tun" -config "$CONFIG_FILE" -link "$alt_v4" 2>/dev/null || true)"
+                if [[ -n "$v4_links" ]]; then
+                    printf "\n${C_DIM}# 附：公网 IPv4 备用订阅链接:${C_RESET}\n"
+                    printf "${C_CYAN}%s${C_RESET}\n" "$v4_links"
+                fi
+            fi
+        fi
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 切换 IP 协议模式（无需重装，支持 ipv4 / dual / ipv6 一键切换）
+# ------------------------------------------------------------------------------
+switch_ip_mode() {
+    require_root
+    require_linux_systemd
+    [[ -f "$CONFIG_FILE" && -f "$ENV_FILE" ]] || die "未找到 ${CONFIG_FILE}，请先安装 tsubasa。"
+    load_meta
+
+    local cur_mode
+    cur_mode="$(get_current_ip_mode)"
+    local detected_v4 detected_v6
+    detected_v4="$(detect_public_ipv4)"
+    detected_v6="$(detect_public_ipv6)"
+
+    local new_mode="${1:-${OPT_IP_MODE}}"
+    if [[ -z "$new_mode" ]]; then
+        section "切换 IP 协议模式（当前: ${cur_mode}）"
+        cat >/dev/tty <<EOF
+本机公网检测: IPv4=${detected_v4:-无} | IPv6=${detected_v6:-无}
+
+  1) 仅 IPv4      (强制 tsubasa 接入与 streams 出站只走 IPv4，避免 IPv6 风控/送中，不影响宿主机 IPv6)
+  2) IPv4+IPv6双栈 (同时支持 v4/v6 接入与隧道双栈；双栈 VPS 访问外部双栈网站默认优先走 IPv6)
+  3) IPv6 优先接入 (生成公网 IPv6 订阅链接供客户端直连，同时开启隧道双栈出站)
+  0) 取消返回
+
+EOF
+        local sel
+        sel="$(prompt_input "请选择目标 IP 模式 [0-3]" "1")"
+        case "$sel" in
+            1|ipv4) new_mode="ipv4" ;;
+            2|dual) new_mode="dual" ;;
+            3|ipv6) new_mode="ipv6" ;;
+            0|"")   info "已取消切换。"; return 0 ;;
+            *)      die "无效选项: ${sel}" ;;
+        esac
+    fi
+
+    case "$new_mode" in
+        ipv4|dual|ipv6) ;;
+        *) die "无效的 IP 协议模式: ${new_mode}（可选: ipv4 | dual | ipv6）。" ;;
+    esac
+
+    # 提取当前配置的端口/端口段（兼容 :443 / 0.0.0.0:443 / [::]:443 / :15300-15307）
+    local cur_listen port_part
+    cur_listen="$(sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" | head -n 1)"
+    port_part="${cur_listen##*:}"
+    [[ -z "$port_part" ]] && port_part="443"
+
+    local new_listen=":${port_part}"
+    local new_tun="10.9.0.1/24"
+    local new_host="${SERVER_HOST:-}"
+    case "$new_mode" in
+        ipv4)
+            new_listen="0.0.0.0:${port_part}"
+            new_tun="10.9.0.1/24"
+            if [[ -z "$new_host" || "$new_host" == *:* ]]; then
+                new_host="${detected_v4}"
+            fi
+            ;;
+        dual)
+            new_listen=":${port_part}"
+            new_tun="10.9.0.1/24,fd09::1/64"
+            if [[ -z "$new_host" ]]; then
+                new_host="${detected_v4:-$detected_v6}"
+            fi
+            ;;
+        ipv6)
+            new_listen=":${port_part}"
+            new_tun="10.9.0.1/24,fd09::1/64"
+            if [[ -n "$detected_v6" && ( -z "$new_host" || "$new_host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ) ]]; then
+                new_host="${detected_v6}"
+            fi
+            ;;
+    esac
+
+    # 备份并原子更新 exit.toml 中的 listen 与 tun-addr
+    local tmp_cfg
+    tmp_cfg="$(mktemp "${CONFIG_DIR}/.exit.XXXXXX")"
+    awk -v l="$new_listen" -v t="$new_tun" '
+        /^[[:space:]]*listen[[:space:]]*=/   { print "listen    = \"" l "\""; next }
+        /^[[:space:]]*tun-addr[[:space:]]*=/ { print "tun-addr  = \"" t "\""; next }
+        { print }
+    ' "$CONFIG_FILE" >"$tmp_cfg"
+    chmod 644 "$tmp_cfg"
+    mv -f "$tmp_cfg" "$CONFIG_FILE"
+
+    # 若切回纯 IPv4 且存在 peers.toml 中的 fd09:: 地址，自动清理以免冲突
+    if [[ "$new_mode" == "ipv4" && -f "$PEERS_FILE" ]] && grep -q 'fd09::' "$PEERS_FILE"; then
+        cp -a "$PEERS_FILE" "${PEERS_FILE}.bak"
+        sed -i -E 's/,[[:space:]]*"fd09::[^"]*"//g' "$PEERS_FILE"
+        info "已同步移除 ${PEERS_FILE} 中的 IPv6 地址（旧文件已备份为 ${PEERS_FILE}.bak）"
+    fi
+
+    apply_ip_family_dropin "$new_mode"
+    save_meta "$new_host" "${PRESET_MODE:-quic}" "$GH_PROXY" "$new_mode"
+
+    info "正在验证新配置..."
+    check_current_config || die "配置自检失败，请检查 ${CONFIG_FILE}。"
+
+    info "正在重启 ${SERVICE_NAME} 以应用新的 IP 协议模式..."
+    systemctl restart "$SERVICE_NAME"
+    sleep 1.5
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        ok "IP 协议模式已切换为: ${new_mode}"
+        show_links "$new_host"
+    else
+        err "服务重启失败，最近日志如下:"
+        journalctl -u "$SERVICE_NAME" -n 30 --no-pager >&2 || true
+        exit 1
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -1077,6 +1334,16 @@ show_status() {
     else
         printf "  服务状态:   ${C_RED}未运行${C_RESET}\n"
     fi
+
+    local ip_mode_cur ip_mode_desc
+    ip_mode_cur="$(get_current_ip_mode)"
+    case "$ip_mode_cur" in
+        ipv4) ip_mode_desc="仅 IPv4（已屏蔽 tsubasa-tun 的 IPv6 套接字，强制全走 IPv4）" ;;
+        dual) ip_mode_desc="IPv4 + IPv6 双栈（访问双栈网站默认优先 IPv6）" ;;
+        ipv6) ip_mode_desc="IPv6 优先接入 + 双栈隧道" ;;
+        *)    ip_mode_desc="$ip_mode_cur" ;;
+    esac
+    printf "  IP 协议:    ${C_CYAN}%s${C_RESET}\n" "$ip_mode_desc"
 
     if [[ -r /proc/sys/net/core/rmem_max ]]; then
         local rmem cc
@@ -1248,23 +1515,25 @@ show_menu() {
         printf "  --------------------------------------------------\n"
         printf "  ${C_CYAN}4.${C_RESET} 查看运行状态、硬件加速与在线用户统计\n"
         printf "  ${C_CYAN}5.${C_RESET} 导出 yamabiko 订阅链接 (tsubasa://) 与配置\n"
-        printf "  ${C_CYAN}6.${C_RESET} 管理多用户隔离 (peers.toml 热重载)\n"
-        printf "  ${C_CYAN}7.${C_RESET} 重启 / 热重载 / 停止服务\n"
-        printf "  ${C_CYAN}8.${C_RESET} 查看实时运行日志 (Ctrl+C 退出)\n"
-        printf "  ${C_CYAN}9.${C_RESET} 更新本管理脚本\n"
+        printf "  ${C_CYAN}6.${C_RESET} 切换 IP 协议模式 (仅 IPv4 / 双栈 / IPv6 优先)\n"
+        printf "  ${C_CYAN}7.${C_RESET} 管理多用户隔离 (peers.toml 热重载)\n"
+        printf "  ${C_CYAN}8.${C_RESET} 重启 / 热重载 / 停止服务\n"
+        printf "  ${C_CYAN}9.${C_RESET} 查看实时运行日志 (Ctrl+C 退出)\n"
+        printf "  ${C_CYAN}10.${C_RESET} 更新本管理脚本\n"
         printf "  ${C_DIM}0.${C_RESET} 退出\n"
         printf "${C_BOLD}${C_BLUE}====================================================${C_RESET}\n"
 
         local sel
-        sel="$(prompt_input "请选择操作编号 [0-9]" "0")"
+        sel="$(prompt_input "请选择操作编号 [0-10]" "0")"
         case "$sel" in
             1) do_install ;;
             2) do_upgrade ;;
             3) do_uninstall; break ;;
             4) show_status ;;
             5) show_links ;;
-            6) manage_peers ;;
-            7)
+            6) switch_ip_mode ;;
+            7) manage_peers ;;
+            8)
                 printf "\n  1) 无感热重载 (reload)\n  2) 重启服务 (restart)\n  3) 停止服务 (stop)\n  0) 返回\n\n"
                 local act
                 act="$(prompt_input "请选择" "1")"
@@ -1274,8 +1543,8 @@ show_menu() {
                     3) systemctl stop "$SERVICE_NAME" && ok "已停止服务" ;;
                 esac
                 ;;
-            8) journalctl -u "$SERVICE_NAME" -f -n 50 || true ;;
-            9) do_self_update ;;
+            9) journalctl -u "$SERVICE_NAME" -f -n 50 || true ;;
+            10) do_self_update ;;
             0|"") break ;;
             *) warn "无效选项: ${sel}" ;;
         esac
@@ -1298,25 +1567,27 @@ tsubasa 一键安装 / 升级 / 卸载脚本 (tsubasa_wiki v${SCRIPT_VERSION})
   uninstall     一键彻底卸载 tsubasa 及系统调优配置
   status        查看运行状态、硬件加速与实时在线统计
   link          导出 yamabiko 订阅链接 (tsubasa://) 与配置
+  ip [模式]     一键切换 IP 协议模式（ipv4 | dual | ipv6，免重装）
   peers         管理多用户隔离 (peers.toml)
   logs          实时查看 systemd 运行日志
   self-update   更新管理脚本自身
   menu          打开交互式管理面板（无参数时的默认行为）
 
 常用选项:
-  -y, --yes               非交互静默模式（自动采用最佳默认参数）
-  --mode <quic|multiport> 预设模式: quic (默认443伪装) 或 multiport (15300-15307多端口)
-  --port <端口|端口段>     指定监听端口，如 443 或 15300-15307
-  --sni <域名[:端口]>      指定 QUIC 伪装回落站点（默认 www.fastly.com:443）
-  --password <密码>        自定义连接密码（默认自动生成强随机密码）
-  --host <IP|域名>         指定生成订阅链接时使用的公网地址
-  --max-rate <速率>        设置 VPS 端口带宽上限，如 200M / 500M / 1G
-  --ipv6 <auto|on|off>    隧道 IPv6 双栈开关（默认 auto 自动检测）
-  --c2c                   开启客户端内网互访 (client-to-client)
-  --version <版本号>       指定安装或升级的版本号（如 v313.05）
-  --mirror <URL>          GitHub 加速代理前缀（也可通过 GH_PROXY 环境变量设置）
-  --keep-config           卸载时保留 /etc/tsubasa 配置目录
-  -h, --help              显示此帮助信息
+  -y, --yes                 非交互静默模式（自动采用最佳默认参数）
+  --mode <quic|multiport>   预设模式: quic (默认443伪装) 或 multiport (15300-15307多端口)
+  --ip-mode <ipv4|dual|ipv6> IP 协议模式: ipv4 (推荐纯v4) | dual (双栈) | ipv6 (IPv6优先接入)
+  --port <端口|端口段>       指定监听端口，如 443 或 15300-15307
+  --sni <域名[:端口]>        指定 QUIC 伪装回落站点（默认 www.fastly.com:443）
+  --password <密码>          自定义连接密码（默认自动生成强随机密码）
+  --host <IP|域名>           指定生成订阅链接时使用的公网地址
+  --max-rate <速率>          设置 VPS 端口带宽上限，如 200M / 500M / 1G
+  --ipv6 <auto|on|off>      兼容旧参数（等价于 --ip-mode dual / ipv4）
+  --c2c                     开启客户端内网互访 (client-to-client)
+  --version <版本号>         指定安装或升级的版本号（如 v313.05）
+  --mirror <URL>            GitHub 加速代理前缀（也可通过 GH_PROXY 环境变量设置）
+  --keep-config             卸载时保留 /etc/tsubasa 配置目录
+  -h, --help                显示此帮助信息
 
 一键示例:
   一键安装:   bash <(curl -fsSL ${WIKI_RAW_URL}) install
@@ -1329,14 +1600,19 @@ EOF
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            install|upgrade|update|uninstall|remove|status|link|peers|logs|self-update|menu)
+            install|upgrade|update|uninstall|remove|status|link|ip|peers|logs|self-update|menu)
                 ACTION="$1"
                 shift
+                if [[ "$ACTION" == "ip" && $# -gt 0 && "$1" =~ ^(ipv4|dual|ipv6)$ ]]; then
+                    ACTION_ARG="$1"
+                    shift
+                fi
                 ;;
             -y|--yes)        AUTO_YES=1; shift ;;
             --keep-config)   KEEP_CONFIG=1; shift ;;
             --c2c)           OPT_C2C=1; shift ;;
             --mode)          OPT_MODE="${2:?--mode 需要参数}"; shift 2 ;;
+            --ip-mode)       OPT_IP_MODE="${2:?--ip-mode 需要参数}"; shift 2 ;;
             --port)          OPT_PORT="${2:?--port 需要参数}"; shift 2 ;;
             --sni)           OPT_SNI="${2:?--sni 需要参数}"; shift 2 ;;
             --password)      OPT_PASSWORD="${2:?--password 需要参数}"; shift 2 ;;
@@ -1359,6 +1635,7 @@ main() {
         uninstall|remove) do_uninstall ;;
         status)           show_status ;;
         link)             show_links ;;
+        ip)               switch_ip_mode "$ACTION_ARG" ;;
         peers)            manage_peers ;;
         logs)             require_root; journalctl -u "$SERVICE_NAME" -f -n 50 ;;
         self-update)      do_self_update ;;

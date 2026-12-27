@@ -1,0 +1,48 @@
+# /etc/tsubasa/exit.toml — tsubasa-tun 服务端最佳实战配置模板
+# 配合 /etc/tsubasa/tun.env 中的 TSUBASA_PASSWORD 与 TSUBASA_FLAGS=-config /etc/tsubasa/exit.toml 使用
+# 文档参考: https://github.com/AFK-in-RL/tsubasa/blob/main/deploy/exit.toml.example
+
+mode      = "server"
+
+# 监听地址：
+# - QUIC/TLS 深度伪装模式推荐 ":443"（配合下方 look 与 look-site）
+# - 多端口跳跃抗丢包模式推荐 ":15300-15307"（注释下方 look 与 look-site）
+listen    = ":443"
+
+# auto 同时监听 UDP 与 Fake-TCP：正常走高速 UDP，UDP 被限速/阻断时客户端自动无缝切到 Fake-TCP
+transport = "auto"
+
+# 隧道内网地址：如服务器具备公网 IPv6，可设为 "10.9.0.1/24,fd09::1/64" 开启双栈
+tun-addr  = "10.9.0.1/24"
+
+# 开启互联网网关转发与 NAT（含 Open-Cone NAT 与 nftables flowtable 硬件加速，退出自动还原）
+gateway   = true
+
+# 【最关键提速选项】开启 TCP 流模式（配合 yamabiko 客户端在 5%~20% 丢包下仍可跑满 85%+ 带宽）
+streams   = true
+
+# 开启自适应 GF(256) 滑动窗口前向纠错 (FEC) + HARQ
+fec       = true
+
+# 允许多个客户端同时连接（每台设备自动分配独立隧道 IP，互不冲突）
+multi     = true
+
+# 自动接管本机防火墙放行、防陌生包洪泛限速与 nftables 快速转发（退出自动还原）
+firewall  = true
+
+# QUIC / Chrome HTTP/3 伪装（用于生成 yamabiko 订阅链接；服务端本身同时兼容 obfs 与 look 客户端）
+# look-site 为真实支持 HTTP/3 + 0-RTT 的站点，主动探测者会被透明转发到该站点
+look      = "quic"
+look-site = "www.fastly.com:443"
+
+# 本地控制接口（用于 tsubasa 管理菜单实时查看在线用户、连接数及无感热重载）
+control   = "unix:/run/tsubasa-tun.sock"
+
+# 可选：VPS 端口限速保护（如果服务商限制了端口带宽如 200M / 500M，取消注释可避免无谓冗余纠错）
+# max-rate = "500M"
+
+# 可选：允许同一服务器下的客户端通过隧道内网互访（默认关闭以隔离客户端）
+# client-to-client = true
+
+# 可选：多用户独立密码与 IP 隔离文件（使用 `tsubasa` 菜单可一键管理并热重载）
+# peers = "/etc/tsubasa/peers.toml"

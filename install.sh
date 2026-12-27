@@ -30,7 +30,7 @@ set -euo pipefail
 # ------------------------------------------------------------------------------
 # 全局常量
 # ------------------------------------------------------------------------------
-readonly SCRIPT_VERSION="1.0.0"
+readonly SCRIPT_VERSION="1.0.1"
 readonly UPSTREAM_REPO="AFK-in-RL/tsubasa"
 readonly WIKI_REPO="zepro911/tsubasa_wiki"
 readonly WIKI_RAW_URL="https://raw.githubusercontent.com/${WIKI_REPO}/main/install.sh"
@@ -82,14 +82,14 @@ trap cleanup_all EXIT
 # 终端颜色与日志工具
 # ------------------------------------------------------------------------------
 if [[ -t 1 ]]; then
-    C_RESET='\033[0m'
-    C_BOLD='\033[1m'
-    C_RED='\033[0;31m'
-    C_GREEN='\033[0;32m'
-    C_YELLOW='\033[0;33m'
-    C_BLUE='\033[0;34m'
-    C_CYAN='\033[0;36m'
-    C_DIM='\033[2m'
+    C_RESET=$'\033[0m'
+    C_BOLD=$'\033[1m'
+    C_RED=$'\033[0;31m'
+    C_GREEN=$'\033[0;32m'
+    C_YELLOW=$'\033[0;33m'
+    C_BLUE=$'\033[0;34m'
+    C_CYAN=$'\033[0;36m'
+    C_DIM=$'\033[2m'
 else
     C_RESET='' C_BOLD='' C_RED='' C_GREEN='' C_YELLOW='' C_BLUE='' C_CYAN='' C_DIM=''
 fi
@@ -585,16 +585,18 @@ install_shortcut_script() {
     ok "已安装管理快捷命令: 输入 ${C_GREEN}tsubasa${C_RESET} 即可随时打开运维菜单"
 }
 
+# 安全读取 /etc/tsubasa/tun.env 中的密码（避免 source 误把未加引号的 TSUBASA_FLAGS 当命令执行）
+read_env_password() {
+    [[ -f "$ENV_FILE" ]] || return 0
+    sed -n 's/^[[:space:]]*TSUBASA_PASSWORD=//p' "$ENV_FILE" | head -n 1 | tr -d "\"'\r"
+}
+
 # 验证配置是否可通过 tsubasa-tun -check
 check_current_config() {
     [[ -f "$CONFIG_FILE" && -f "$ENV_FILE" ]] || return 1
-    (
-        set -a
-        # shellcheck disable=SC1090
-        source "$ENV_FILE"
-        set +a
-        "${INSTALL_BIN_DIR}/tsubasa-tun" -config "$CONFIG_FILE" -check
-    )
+    local pw
+    pw="$(read_env_password)"
+    TSUBASA_PASSWORD="$pw" "${INSTALL_BIN_DIR}/tsubasa-tun" -config "$CONFIG_FILE" -check
 }
 
 # ------------------------------------------------------------------------------
@@ -1007,20 +1009,15 @@ show_links() {
         || die "未找到完整的安装配置（${CONFIG_FILE} / ${ENV_FILE}）。"
 
     section "yamabiko 客户端订阅链接 (tsubasa://)"
-    local links=""
-    links="$(
-        set -a
-        # shellcheck disable=SC1090
-        source "$ENV_FILE"
-        set +a
-        "${INSTALL_BIN_DIR}/tsubasa-tun" -config "$CONFIG_FILE" -link "$host" 2>&1
-    )" || die "生成订阅链接失败: ${links}"
+    local pw links=""
+    pw="$(read_env_password)"
+    links="$(TSUBASA_PASSWORD="$pw" "${INSTALL_BIN_DIR}/tsubasa-tun" -config "$CONFIG_FILE" -link "$host" 2>&1)" \
+        || die "生成订阅链接失败: ${links}"
 
     printf "${C_GREEN}%s${C_RESET}\n" "$links"
 
     # 同时输出可读的 yamabiko.toml 参考配置（适合无界面 Linux / 命令行客户端）
-    local pw listen_val port_first look_val look_site_val sni_host tun_val
-    pw="$(sed -n 's/^TSUBASA_PASSWORD=//p' "$ENV_FILE" | head -n 1 | tr -d "\"'")"
+    local listen_val port_first look_val look_site_val sni_host tun_val
     listen_val="$(sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" | head -n 1)"
     port_first="${listen_val##*:}"
     port_first="${port_first%%-*}"

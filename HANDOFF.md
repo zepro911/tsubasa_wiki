@@ -1,7 +1,7 @@
 # tsubasa_wiki 项目交接文档
 
 **更新时间**：2026-12-27  
-**当前脚本版本**：`v1.1.0`  
+**当前脚本版本**：`v1.2.0`  
 **对应上游内核**：[AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)（已验证最新 Release `v313.05`，Wire Protocol 2）
 
 ---
@@ -33,6 +33,7 @@
 | `dc42374` | `v1.0.0` | 初版交付：一键安装（最佳性能预设）、一键升级（SHA256 校验 + `-check` 预检 + 回滚 + 无感热重载）、一键卸载、多用户 `peers.toml` 管理、交互面板及中文 Wiki。 |
 | `dd26ab5` | `v1.0.1` | 根据真实 VPS 部署日志修复两处问题：① 颜色变量改为 Bash ANSI-C 转义 `$'\033[...'`，消除 heredoc 与 `%s` 中的 `\033` 字面量乱码；② 新增 `read_env_password()` 安全读取密码，修复 `source /etc/tsubasa/tun.env` 时因无引号 `TSUBASA_FLAGS=-config /etc/tsubasa/exit.toml` 触发 `Permission denied` 报错。 |
 | `b465986` | `v1.1.0` | 新增 **IP 协议模式选择**（`ipv4` / `dual` / `ipv6`，默认改为 `ipv4`）与免重装一键切换命令 `tsubasa ip`；通过 systemd drop-in 进程级屏蔽 IPv6 解决纯 Go 二进制强制优先走 IPv6 的问题。 |
+| `v1.2.0` | `v1.2.0` | ① 修复安装向导与 `tsubasa ip` 中 IP 协议模式（及预设/站点）输入提示仅显示数字编号的问题，改用高亮 `printf` 菜单并在提示行直接标注编号含义与增加非法输入重选；② 新增免重装一键切换部署预设模式命令 `tsubasa mode [quic\|multiport]` 及交互菜单项（自动保留原密码、IP 模式、`peers.toml` 与限速配置，先 `-check` 验证临时配置再原子替换）；③ 修复 `detect_public_ipv6()` 在 `set -e` 下可能返回非零退出码及 `is_interactive()` 的 `/dev/tty` 探测逻辑。 |
 
 ---
 
@@ -84,9 +85,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/i
 tsubasa                # 打开交互式运维面板
 tsubasa upgrade        # 一键升级最新官方内核（无感热重载）
 tsubasa self-update    # 更新 /usr/local/bin/tsubasa 脚本自身
+tsubasa mode           # 免重装切换部署预设模式（quic | multiport）
 tsubasa ip ipv4        # 免重装切换 IP 协议模式（ipv4 | dual | ipv6）
 tsubasa link           # 导出 yamabiko 订阅链接与配置参考
-tsubasa status         # 查看版本、硬件加速、IP 模式与在线统计
+tsubasa status         # 查看版本、部署模式、IP 模式与在线统计
 tsubasa peers          # 多用户隔离管理（peers.toml 热重载）
 tsubasa logs           # 查看实时 systemd 日志
 tsubasa uninstall      # 一键彻底卸载（可选 --keep-config）

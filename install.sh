@@ -30,7 +30,7 @@ set -euo pipefail
 # ------------------------------------------------------------------------------
 # 全局常量
 # ------------------------------------------------------------------------------
-readonly SCRIPT_VERSION="1.1.0"
+readonly SCRIPT_VERSION="1.2.0"
 readonly UPSTREAM_REPO="AFK-in-RL/tsubasa"
 readonly WIKI_REPO="zepro911/tsubasa_wiki"
 readonly WIKI_RAW_URL="https://raw.githubusercontent.com/${WIKI_REPO}/main/install.sh"
@@ -136,7 +136,8 @@ detect_arch() {
 }
 
 is_interactive() {
-    [[ "$AUTO_YES" -eq 0 && -r /dev/tty ]]
+    [[ "$AUTO_YES" -eq 0 ]] || return 1
+    ( : </dev/tty && : >/dev/tty ) 2>/dev/null
 }
 
 # 安全读取用户输入（支持 curl | bash 场景，从 /dev/tty 读取）
@@ -316,7 +317,10 @@ detect_public_ipv6() {
         fi
     done
     ip6="$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
-    [[ "$ip6" == *:* ]] && printf '%s' "$ip6"
+    if [[ "$ip6" == *:* ]]; then
+        printf '%s' "$ip6"
+    fi
+    return 0
 }
 
 has_public_ipv6() {
@@ -352,6 +356,24 @@ get_current_ip_mode() {
         echo "dual"
     else
         echo "ipv4"
+    fi
+}
+
+# 读取当前生效的部署预设模式: quic | multiport
+get_current_preset_mode() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        if grep -Eq '^[[:space:]]*look[[:space:]]*=[[:space:]]*"quic"' "$CONFIG_FILE" 2>/dev/null; then
+            echo "quic"
+        else
+            echo "multiport"
+        fi
+        return 0
+    fi
+    load_meta
+    if [[ "${PRESET_MODE:-}" == "multiport" ]]; then
+        echo "multiport"
+    else
+        echo "quic"
     fi
 }
 
@@ -658,12 +680,13 @@ read_env_password() {
     sed -n 's/^[[:space:]]*TSUBASA_PASSWORD=//p' "$ENV_FILE" | head -n 1 | tr -d "\"'\r"
 }
 
-# 验证配置是否可通过 tsubasa-tun -check
+# 验证配置是否可通过 tsubasa-tun -check（可选传入待验证的临时配置文件路径）
 check_current_config() {
-    [[ -f "$CONFIG_FILE" && -f "$ENV_FILE" ]] || return 1
+    local cfg="${1:-$CONFIG_FILE}"
+    [[ -f "$cfg" && -f "$ENV_FILE" ]] || return 1
     local pw
     pw="$(read_env_password)"
-    TSUBASA_PASSWORD="$pw" "${INSTALL_BIN_DIR}/tsubasa-tun" -config "$CONFIG_FILE" -check
+    TSUBASA_PASSWORD="$pw" "${INSTALL_BIN_DIR}/tsubasa-tun" -config "$cfg" -check
 }
 
 # ------------------------------------------------------------------------------
@@ -701,15 +724,13 @@ do_install() {
             default_choice="2"
         fi
         if is_interactive; then
-            cat >/dev/tty <<EOF
-
-请选择部署预设模式（两种模式均已开启 streams 流模式 + FEC 纠错 + UDP/Fake-TCP 自动切换）:
-  1) QUIC/Chrome HTTP/3 深度伪装模式 (推荐，默认 443 端口 + 主动探测回落真实站点)
-  2) 多端口跳跃抗丢包增强模式 (默认 15300-15307 端口段 + 加密混淆，避免单端口限速/封锁)
-
-EOF
+            {
+                printf "\n${C_BOLD}请选择部署预设模式${C_RESET}（两种模式均已开启 streams 流模式 + FEC 纠错 + UDP/Fake-TCP 自动切换）:\n"
+                printf "  ${C_GREEN}1)${C_RESET} ${C_BOLD}QUIC/Chrome HTTP/3 深度伪装模式${C_RESET} (推荐，默认 443 端口 + 主动探测回落真实站点)\n"
+                printf "  ${C_CYAN}2)${C_RESET} ${C_BOLD}多端口跳跃抗丢包增强模式${C_RESET} (默认 15300-15307 端口段 + 加密混淆，避免单端口限速/封锁)\n\n"
+            } >/dev/tty
             local choice
-            choice="$(prompt_input "请输入模式编号 (1 或 2)" "$default_choice")"
+            choice="$(prompt_input "请选择部署模式 (1=QUIC伪装 / 2=多端口跳跃)" "$default_choice")"
             case "$choice" in
                 2|multiport) preset="multiport" ;;
                 *)           preset="quic" ;;
@@ -740,18 +761,16 @@ EOF
     if [[ "$preset" == "quic" ]]; then
         if [[ -z "$look_site" ]]; then
             if is_interactive; then
-                cat >/dev/tty <<'EOF'
-
-请选择 QUIC/TLS 伪装与主动探测回落目标站点（均为官方实测支持 HTTP/3 + 0-RTT 的站点，需客户端直连可达）:
-  1) www.fastly.com:443        (推荐，全球 CDN 节点多、低延迟)
-  2) developer.mozilla.org:443
-  3) www.shopify.com:443
-  4) caddyserver.com:443
-  或直接输入自定义域名（如 example.com 或 example.com:443）
-
-EOF
+                {
+                    printf "\n${C_BOLD}请选择 QUIC/TLS 伪装与主动探测回落目标站点${C_RESET}（均为官方实测支持 HTTP/3 + 0-RTT 的站点，需客户端直连可达）:\n"
+                    printf "  ${C_GREEN}1)${C_RESET} www.fastly.com:443        (推荐，全球 CDN 节点多、低延迟)\n"
+                    printf "  ${C_CYAN}2)${C_RESET} developer.mozilla.org:443\n"
+                    printf "  ${C_CYAN}3)${C_RESET} www.shopify.com:443\n"
+                    printf "  ${C_CYAN}4)${C_RESET} caddyserver.com:443\n"
+                    printf "  或直接输入自定义域名（如 example.com 或 example.com:443）\n\n"
+                } >/dev/tty
                 local sni_in
-                sni_in="$(prompt_input "请选择编号或输入域名" "1")"
+                sni_in="$(prompt_input "请选择站点编号 (1=fastly / 2=mozilla / 3=shopify / 4=caddy) 或输入域名" "1")"
                 case "$sni_in" in
                     1|"") look_site="www.fastly.com:443" ;;
                     2)    look_site="developer.mozilla.org:443" ;;
@@ -770,6 +789,7 @@ EOF
     fi
 
     # 5. 选择 IP 协议模式（ipv4 | dual | ipv6）
+    info "正在检测本机公网 IPv4 / IPv6 地址..."
     local detected_v4 detected_v6
     detected_v4="$(detect_public_ipv4)"
     detected_v6="$(detect_public_ipv6)"
@@ -786,29 +806,32 @@ EOF
         local default_ip_choice="1"
         [[ -z "$detected_v4" && -n "$detected_v6" ]] && default_ip_choice="3"
         if is_interactive; then
-            cat >/dev/tty <<EOF
-
-请选择 IP 协议模式（本机检测: IPv4=${detected_v4:-无} | IPv6=${detected_v6:-无}）:
-  1) 仅 IPv4      (推荐：强制 tsubasa 接入与 streams 出站只走 IPv4，避免 IPv6 风控/送中，不影响宿主机 IPv6)
-  2) IPv4+IPv6双栈 (同时支持 v4/v6 接入与隧道双栈；双栈 VPS 访问外部双栈网站默认优先走 IPv6)
-  3) IPv6 优先接入 (生成公网 IPv6 订阅链接供客户端直连，同时开启隧道双栈出站)
-
-EOF
+            {
+                printf "\n${C_BOLD}请选择 IP 协议模式${C_RESET}（本机检测: IPv4=${C_CYAN}%s${C_RESET} | IPv6=${C_CYAN}%s${C_RESET}）:\n" "${detected_v4:-无}" "${detected_v6:-无}"
+                printf "  ${C_GREEN}1)${C_RESET} ${C_BOLD}仅 IPv4${C_RESET}       [ipv4] — 推荐：强制接入与 streams 出站全部走 IPv4，避免 IPv6 风控/送中（不影响宿主机 IPv6）\n"
+                printf "  ${C_CYAN}2)${C_RESET} ${C_BOLD}IPv4+IPv6双栈${C_RESET} [dual] — 同时支持 v4/v6 接入与隧道双栈（双栈 VPS 访问外部双栈网站默认优先走 IPv6）\n"
+                printf "  ${C_CYAN}3)${C_RESET} ${C_BOLD}IPv6 优先接入${C_RESET} [ipv6] — 生成公网 IPv6 订阅链接供客户端直连，同时开启隧道双栈出站\n\n"
+            } >/dev/tty
             local ip_choice
-            ip_choice="$(prompt_input "请选择 IP 协议模式编号 (1 / 2 / 3)" "$default_ip_choice")"
-            case "$ip_choice" in
-                2|dual) ip_mode="dual" ;;
-                3|ipv6) ip_mode="ipv6" ;;
-                *)      ip_mode="ipv4" ;;
-            esac
+            while true; do
+                ip_choice="$(prompt_input "请选择 IP 协议模式 (1=仅IPv4 / 2=IPv4+IPv6双栈 / 3=IPv6优先)" "$default_ip_choice")"
+                case "$ip_choice" in
+                    1|ipv4|v4)   ip_mode="ipv4"; break ;;
+                    2|dual)      ip_mode="dual"; break ;;
+                    3|ipv6|v6)   ip_mode="ipv6"; break ;;
+                    *) warn "无效选项: ${ip_choice}，请输入 1（仅IPv4）、2（IPv4+IPv6双栈）或 3（IPv6优先）。" ;;
+                esac
+            done
         else
             [[ "$default_ip_choice" == "3" ]] && ip_mode="ipv6" || ip_mode="ipv4"
         fi
     fi
 
     case "$ip_mode" in
-        ipv4|dual|ipv6) ;;
-        *) die "无效的 --ip-mode 值: ${ip_mode}（可选: ipv4 | dual | ipv6）。" ;;
+        ipv4) ok "已选择 IP 协议模式: 仅 IPv4 (ipv4)" ;;
+        dual) ok "已选择 IP 协议模式: IPv4+IPv6 双栈 (dual)" ;;
+        ipv6) ok "已选择 IP 协议模式: IPv6 优先接入 (ipv6)" ;;
+        *)    die "无效的 --ip-mode 值: ${ip_mode}（可选: ipv4 | dual | ipv6）。" ;;
     esac
 
     local listen_bind=":${listen_port}"
@@ -961,6 +984,8 @@ ${C_BOLD}${C_YELLOW}================ 重要提示 ================${C_RESET}
    只有 yamabiko + 服务端 streams=true 才能开启高速 TCP 流模式（高丢包线路提速数倍）！
 3. ${C_BOLD}日常运维快捷命令:${C_RESET}
    - 打开管理菜单: ${C_GREEN}tsubasa${C_RESET}
+   - 切换部署模式: ${C_GREEN}tsubasa mode${C_RESET}     (QUIC 伪装 ↔ 多端口跳跃，免重装)
+   - 切换 IP 协议: ${C_GREEN}tsubasa ip${C_RESET}       (仅 IPv4 / 双栈 / IPv6 优先，免重装)
    - 一键升级内核: ${C_GREEN}tsubasa upgrade${C_RESET}  (自动校验 + 无感热重载)
    - 查看订阅链接: ${C_GREEN}tsubasa link${C_RESET}
    - 查看运行状态: ${C_GREEN}tsubasa status${C_RESET}
@@ -1216,31 +1241,33 @@ switch_ip_mode() {
 
     local cur_mode
     cur_mode="$(get_current_ip_mode)"
+    info "正在检测本机公网 IPv4 / IPv6 地址..."
     local detected_v4 detected_v6
     detected_v4="$(detect_public_ipv4)"
     detected_v6="$(detect_public_ipv6)"
 
     local new_mode="${1:-${OPT_IP_MODE}}"
     if [[ -z "$new_mode" ]]; then
+        is_interactive || die "非交互模式下请直接指定模式: tsubasa ip <ipv4|dual|ipv6>"
         section "切换 IP 协议模式（当前: ${cur_mode}）"
-        cat >/dev/tty <<EOF
-本机公网检测: IPv4=${detected_v4:-无} | IPv6=${detected_v6:-无}
-
-  1) 仅 IPv4      (强制 tsubasa 接入与 streams 出站只走 IPv4，避免 IPv6 风控/送中，不影响宿主机 IPv6)
-  2) IPv4+IPv6双栈 (同时支持 v4/v6 接入与隧道双栈；双栈 VPS 访问外部双栈网站默认优先走 IPv6)
-  3) IPv6 优先接入 (生成公网 IPv6 订阅链接供客户端直连，同时开启隧道双栈出站)
-  0) 取消返回
-
-EOF
+        {
+            printf "本机公网检测: IPv4=${C_CYAN}%s${C_RESET} | IPv6=${C_CYAN}%s${C_RESET}\n\n" "${detected_v4:-无}" "${detected_v6:-无}"
+            printf "  ${C_GREEN}1)${C_RESET} ${C_BOLD}仅 IPv4${C_RESET}       [ipv4] — 强制接入与 streams 出站全部走 IPv4，避免 IPv6 风控/送中（不影响宿主机 IPv6）\n"
+            printf "  ${C_CYAN}2)${C_RESET} ${C_BOLD}IPv4+IPv6双栈${C_RESET} [dual] — 同时支持 v4/v6 接入与隧道双栈（双栈 VPS 访问外部双栈网站默认优先走 IPv6）\n"
+            printf "  ${C_CYAN}3)${C_RESET} ${C_BOLD}IPv6 优先接入${C_RESET} [ipv6] — 生成公网 IPv6 订阅链接供客户端直连，同时开启隧道双栈出站\n"
+            printf "  ${C_DIM}0)${C_RESET} 取消返回\n\n"
+        } >/dev/tty
         local sel
-        sel="$(prompt_input "请选择目标 IP 模式 [0-3]" "1")"
-        case "$sel" in
-            1|ipv4) new_mode="ipv4" ;;
-            2|dual) new_mode="dual" ;;
-            3|ipv6) new_mode="ipv6" ;;
-            0|"")   info "已取消切换。"; return 0 ;;
-            *)      die "无效选项: ${sel}" ;;
-        esac
+        while true; do
+            sel="$(prompt_input "请选择目标 IP 模式 (1=仅IPv4 / 2=IPv4+IPv6双栈 / 3=IPv6优先 / 0=取消)" "1")"
+            case "$sel" in
+                1|ipv4|v4) new_mode="ipv4"; break ;;
+                2|dual)    new_mode="dual"; break ;;
+                3|ipv6|v6) new_mode="ipv6"; break ;;
+                0|"")      info "已取消切换。"; return 0 ;;
+                *)         warn "无效选项: ${sel}，请输入 1（仅IPv4）、2（IPv4+IPv6双栈）、3（IPv6优先）或 0（取消）。" ;;
+            esac
+        done
     fi
 
     case "$new_mode" in
@@ -1300,7 +1327,7 @@ EOF
     fi
 
     apply_ip_family_dropin "$new_mode"
-    save_meta "$new_host" "${PRESET_MODE:-quic}" "$GH_PROXY" "$new_mode"
+    save_meta "$new_host" "$(get_current_preset_mode)" "$GH_PROXY" "$new_mode"
 
     info "正在验证新配置..."
     check_current_config || die "配置自检失败，请检查 ${CONFIG_FILE}。"
@@ -1311,6 +1338,174 @@ EOF
     if systemctl is-active --quiet "$SERVICE_NAME"; then
         ok "IP 协议模式已切换为: ${new_mode}"
         show_links "$new_host"
+    else
+        err "服务重启失败，最近日志如下:"
+        journalctl -u "$SERVICE_NAME" -n 30 --no-pager >&2 || true
+        exit 1
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 切换部署预设模式（无需重装，支持 quic / multiport 一键切换，保留密码/IP模式/peers）
+# ------------------------------------------------------------------------------
+switch_preset_mode() {
+    require_root
+    require_linux_systemd
+    [[ -f "$CONFIG_FILE" && -f "$ENV_FILE" ]] || die "未找到 ${CONFIG_FILE}，请先安装 tsubasa。"
+    load_meta
+
+    local cur_preset cur_ip_mode cur_listen cur_port cur_sni
+    cur_preset="$(get_current_preset_mode)"
+    cur_ip_mode="$(get_current_ip_mode)"
+    cur_listen="$(sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" | head -n 1)"
+    cur_port="${cur_listen##*:}"
+    cur_sni="$(sed -n 's/^[[:space:]]*look-site[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" | head -n 1)"
+
+    local cur_preset_label="QUIC 伪装 (quic)"
+    [[ "$cur_preset" == "multiport" ]] && cur_preset_label="多端口跳跃 (multiport)"
+
+    local new_preset="${1:-${OPT_MODE}}"
+    if [[ -z "$new_preset" ]]; then
+        is_interactive || die "非交互模式下请直接指定模式: tsubasa mode <quic|multiport>"
+        local default_sel="2"
+        [[ "$cur_preset" == "multiport" ]] && default_sel="1"
+
+        section "切换部署预设模式（当前: ${cur_preset_label} | 监听: ${cur_listen:-未知}）"
+        {
+            printf "  ${C_GREEN}1)${C_RESET} ${C_BOLD}QUIC/Chrome HTTP/3 深度伪装模式${C_RESET} [quic]      — 单端口(推荐 443) + 主动探测回落真实站点\n"
+            printf "  ${C_CYAN}2)${C_RESET} ${C_BOLD}多端口跳跃抗丢包增强模式${C_RESET}        [multiport] — 端口段(推荐 15300-15307) + 加密混淆，避免单端口限速/封锁\n"
+            printf "  ${C_DIM}0)${C_RESET} 取消返回\n\n"
+        } >/dev/tty
+        local sel
+        while true; do
+            sel="$(prompt_input "请选择目标部署模式 (1=QUIC伪装 / 2=多端口跳跃 / 0=取消)" "$default_sel")"
+            case "$sel" in
+                1|quic)      new_preset="quic"; break ;;
+                2|multiport) new_preset="multiport"; break ;;
+                0|"")        info "已取消切换。"; return 0 ;;
+                *)           warn "无效选项: ${sel}，请输入 1（QUIC伪装）、2（多端口跳跃）或 0（取消）。" ;;
+            esac
+        done
+    fi
+
+    case "$new_preset" in
+        quic|multiport) ;;
+        *) die "无效的部署模式: ${new_preset}（可选: quic | multiport）。" ;;
+    esac
+
+    # 确定目标监听端口
+    local listen_port="${OPT_PORT#:}"
+    if [[ -z "$listen_port" ]]; then
+        if [[ "$new_preset" == "quic" ]]; then
+            local port443_other_busy=0
+            if [[ "$cur_port" != "443" ]] && is_port_in_use 443; then
+                port443_other_busy=1
+            fi
+            if [[ "$port443_other_busy" -eq 1 ]]; then
+                if is_interactive; then
+                    listen_port="$(prompt_input "443 端口已被其他程序占用，请输入空闲端口（如 8443）" "8443")"
+                else
+                    listen_port="8443"
+                fi
+            else
+                if is_interactive; then
+                    listen_port="$(prompt_input "QUIC 伪装监听端口（强烈推荐 443）" "443")"
+                else
+                    listen_port="443"
+                fi
+            fi
+        else
+            local default_mp_port="15300-15307"
+            [[ "$cur_port" == *-* ]] && default_mp_port="$cur_port"
+            if is_interactive; then
+                listen_port="$(prompt_input "多端口监听端口或端口段（最多 64 个端口，推荐 15300-15307）" "$default_mp_port")"
+            else
+                listen_port="$default_mp_port"
+            fi
+        fi
+    fi
+    listen_port="${listen_port#:}"
+    validate_port_spec "$listen_port" || die "无效的端口或端口段: ${listen_port}（单端口 1-65535，或端口段如 15300-15307 且不超过 64 个端口）。"
+
+    # 若目标为 quic，确定回落站点
+    local look_site="${OPT_SNI}"
+    if [[ "$new_preset" == "quic" ]]; then
+        if [[ -z "$look_site" ]]; then
+            if is_interactive; then
+                {
+                    printf "\n${C_BOLD}请选择 QUIC/TLS 伪装回落目标站点${C_RESET}（均支持 HTTP/3 + 0-RTT）:\n"
+                    printf "  ${C_GREEN}1)${C_RESET} www.fastly.com:443        (推荐，全球 CDN 节点多、低延迟)\n"
+                    printf "  ${C_CYAN}2)${C_RESET} developer.mozilla.org:443\n"
+                    printf "  ${C_CYAN}3)${C_RESET} www.shopify.com:443\n"
+                    printf "  ${C_CYAN}4)${C_RESET} caddyserver.com:443\n"
+                    printf "  或直接输入自定义域名（如 example.com 或 example.com:443）\n\n"
+                } >/dev/tty
+                local sni_in
+                sni_in="$(prompt_input "请选择站点编号 (1=fastly / 2=mozilla / 3=shopify / 4=caddy) 或输入域名" "1")"
+                case "$sni_in" in
+                    1|"") look_site="www.fastly.com:443" ;;
+                    2)    look_site="developer.mozilla.org:443" ;;
+                    3)    look_site="www.shopify.com:443" ;;
+                    4)    look_site="caddyserver.com:443" ;;
+                    *)    look_site="$sni_in" ;;
+                esac
+            else
+                look_site="${cur_sni:-www.fastly.com:443}"
+            fi
+        fi
+        if [[ "$look_site" != *:* ]]; then
+            look_site="${look_site}:443"
+        fi
+    fi
+
+    # 保持当前 IP 协议模式的绑定地址前缀
+    local new_listen=":${listen_port}"
+    [[ "$cur_ip_mode" == "ipv4" ]] && new_listen="0.0.0.0:${listen_port}"
+
+    # 在临时文件中生成新配置，先通过 -check 验证再原子替换，避免写入损坏配置
+    local tmp_cfg
+    tmp_cfg="$(mktemp "${CONFIG_DIR}/.exit.XXXXXX")"
+    CLEANUP_PATHS+=("$tmp_cfg")
+
+    awk -v l="$new_listen" '
+        /^[[:space:]]*listen[[:space:]]*=/    { print "listen    = \"" l "\""; next }
+        /^[[:space:]]*look[[:space:]]*=/      { next }
+        /^[[:space:]]*look-site[[:space:]]*=/ { next }
+        /^[[:space:]]*obfs[[:space:]]*=/      { next }
+        /^[[:space:]]*#[[:space:]]*QUIC \/ Chrome HTTP\/3 伪装/ { next }
+        { print }
+    ' "$CONFIG_FILE" | awk '
+        NF { blank=0; print; next }
+        !blank { blank=1; print }
+    ' >"$tmp_cfg"
+
+    if [[ "$new_preset" == "quic" ]]; then
+        cat >>"$tmp_cfg" <<EOF
+
+# QUIC / Chrome HTTP/3 伪装（主动探测者将透明回落至下方真实站点）
+look      = "quic"
+look-site = "${look_site}"
+EOF
+    fi
+    chmod 644 "$tmp_cfg"
+
+    info "正在使用 tsubasa-tun -check 验证新配置..."
+    check_current_config "$tmp_cfg" || die "新配置自检失败，已保持原配置不变。"
+    mv -f "$tmp_cfg" "$CONFIG_FILE"
+
+    save_meta "${SERVER_HOST:-}" "$new_preset" "$GH_PROXY" "$cur_ip_mode"
+
+    info "正在重启 ${SERVICE_NAME} 以应用新的部署模式..."
+    systemctl restart "$SERVICE_NAME"
+    sleep 1.5
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        if [[ "$new_preset" == "quic" ]]; then
+            ok "部署模式已切换为: QUIC 伪装 (listen=${new_listen}, look-site=${look_site})"
+        else
+            ok "部署模式已切换为: 多端口跳跃 (listen=${new_listen})"
+        fi
+        show_links "${SERVER_HOST:-}"
+        printf "\n${C_YELLOW}[提醒]${C_RESET} 请确认云厂商安全组已放行新端口: ${C_GREEN}UDP ${listen_port}${C_RESET} 与 ${C_GREEN}TCP ${listen_port}${C_RESET}，并在客户端重新导入上方链接。\n"
     else
         err "服务重启失败，最近日志如下:"
         journalctl -u "$SERVICE_NAME" -n 30 --no-pager >&2 || true
@@ -1334,6 +1529,15 @@ show_status() {
     else
         printf "  服务状态:   ${C_RED}未运行${C_RESET}\n"
     fi
+
+    local preset_cur preset_desc
+    preset_cur="$(get_current_preset_mode)"
+    case "$preset_cur" in
+        quic)      preset_desc="QUIC/Chrome HTTP/3 伪装模式 (quic)" ;;
+        multiport) preset_desc="多端口跳跃抗丢包模式 (multiport)" ;;
+        *)         preset_desc="$preset_cur" ;;
+    esac
+    printf "  部署模式:   ${C_CYAN}%s${C_RESET}\n" "$preset_desc"
 
     local ip_mode_cur ip_mode_desc
     ip_mode_cur="$(get_current_ip_mode)"
@@ -1516,15 +1720,16 @@ show_menu() {
         printf "  ${C_CYAN}4.${C_RESET} 查看运行状态、硬件加速与在线用户统计\n"
         printf "  ${C_CYAN}5.${C_RESET} 导出 yamabiko 订阅链接 (tsubasa://) 与配置\n"
         printf "  ${C_CYAN}6.${C_RESET} 切换 IP 协议模式 (仅 IPv4 / 双栈 / IPv6 优先)\n"
-        printf "  ${C_CYAN}7.${C_RESET} 管理多用户隔离 (peers.toml 热重载)\n"
-        printf "  ${C_CYAN}8.${C_RESET} 重启 / 热重载 / 停止服务\n"
-        printf "  ${C_CYAN}9.${C_RESET} 查看实时运行日志 (Ctrl+C 退出)\n"
-        printf "  ${C_CYAN}10.${C_RESET} 更新本管理脚本\n"
+        printf "  ${C_CYAN}7.${C_RESET} 切换部署预设模式 (QUIC 伪装 / 多端口跳跃)\n"
+        printf "  ${C_CYAN}8.${C_RESET} 管理多用户隔离 (peers.toml 热重载)\n"
+        printf "  ${C_CYAN}9.${C_RESET} 重启 / 热重载 / 停止服务\n"
+        printf "  ${C_CYAN}10.${C_RESET} 查看实时运行日志 (Ctrl+C 退出)\n"
+        printf "  ${C_CYAN}11.${C_RESET} 更新本管理脚本\n"
         printf "  ${C_DIM}0.${C_RESET} 退出\n"
         printf "${C_BOLD}${C_BLUE}====================================================${C_RESET}\n"
 
         local sel
-        sel="$(prompt_input "请选择操作编号 [0-10]" "0")"
+        sel="$(prompt_input "请选择操作编号 [0-11]" "0")"
         case "$sel" in
             1) do_install ;;
             2) do_upgrade ;;
@@ -1532,19 +1737,20 @@ show_menu() {
             4) show_status ;;
             5) show_links ;;
             6) switch_ip_mode ;;
-            7) manage_peers ;;
-            8)
+            7) switch_preset_mode ;;
+            8) manage_peers ;;
+            9)
                 printf "\n  1) 无感热重载 (reload)\n  2) 重启服务 (restart)\n  3) 停止服务 (stop)\n  0) 返回\n\n"
                 local act
-                act="$(prompt_input "请选择" "1")"
+                act="$(prompt_input "请选择操作 (1=热重载 / 2=重启 / 3=停止 / 0=返回)" "1")"
                 case "$act" in
                     1) systemctl reload "$SERVICE_NAME" && ok "已触发无感热重载" ;;
                     2) systemctl restart "$SERVICE_NAME" && ok "已重启服务" ;;
                     3) systemctl stop "$SERVICE_NAME" && ok "已停止服务" ;;
                 esac
                 ;;
-            9) journalctl -u "$SERVICE_NAME" -f -n 50 || true ;;
-            10) do_self_update ;;
+            10) journalctl -u "$SERVICE_NAME" -f -n 50 || true ;;
+            11) do_self_update ;;
             0|"") break ;;
             *) warn "无效选项: ${sel}" ;;
         esac
@@ -1567,6 +1773,7 @@ tsubasa 一键安装 / 升级 / 卸载脚本 (tsubasa_wiki v${SCRIPT_VERSION})
   uninstall     一键彻底卸载 tsubasa 及系统调优配置
   status        查看运行状态、硬件加速与实时在线统计
   link          导出 yamabiko 订阅链接 (tsubasa://) 与配置
+  mode [模式]   一键切换部署预设模式（quic | multiport，免重装）
   ip [模式]     一键切换 IP 协议模式（ipv4 | dual | ipv6，免重装）
   peers         管理多用户隔离 (peers.toml)
   logs          实时查看 systemd 运行日志
@@ -1592,6 +1799,7 @@ tsubasa 一键安装 / 升级 / 卸载脚本 (tsubasa_wiki v${SCRIPT_VERSION})
 一键示例:
   一键安装:   bash <(curl -fsSL ${WIKI_RAW_URL}) install
   全自动安装: bash <(curl -fsSL ${WIKI_RAW_URL}) install -y
+  切换模式:   tsubasa mode multiport   (或 tsubasa mode quic)
   一键升级:   bash <(curl -fsSL ${WIKI_RAW_URL}) upgrade
   一键卸载:   bash <(curl -fsSL ${WIKI_RAW_URL}) uninstall -y
 EOF
@@ -1600,10 +1808,13 @@ EOF
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            install|upgrade|update|uninstall|remove|status|link|ip|peers|logs|self-update|menu)
+            install|upgrade|update|uninstall|remove|status|link|mode|ip|peers|logs|self-update|menu)
                 ACTION="$1"
                 shift
                 if [[ "$ACTION" == "ip" && $# -gt 0 && "$1" =~ ^(ipv4|dual|ipv6)$ ]]; then
+                    ACTION_ARG="$1"
+                    shift
+                elif [[ "$ACTION" == "mode" && $# -gt 0 && "$1" =~ ^(quic|multiport)$ ]]; then
                     ACTION_ARG="$1"
                     shift
                 fi
@@ -1635,6 +1846,7 @@ main() {
         uninstall|remove) do_uninstall ;;
         status)           show_status ;;
         link)             show_links ;;
+        mode)             switch_preset_mode "$ACTION_ARG" ;;
         ip)               switch_ip_mode "$ACTION_ARG" ;;
         peers)            manage_peers ;;
         logs)             require_root; journalctl -u "$SERVICE_NAME" -f -n 50 ;;

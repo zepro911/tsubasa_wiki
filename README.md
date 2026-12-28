@@ -64,7 +64,7 @@ tsubasa
 | :--- | :--- | :--- |
 | **TCP 流模式 (`streams = true`)** | 默认强制开启 | **最核心提速开关**。搭配官方客户端 **[yamabiko](https://github.com/AFK-in-RL/yamabiko)** 时，TCP 走端到端可靠流而非隧道内二次重传，在 5%~20% 丢包线路下可稳定跑出 **85%+ 带宽**（不开启则可能仅剩 10~50%）。 |
 | **双传输自适应 (`transport = "auto"`)** | 同时监听 UDP 与 Fake-TCP | 日常走低开销 UDP；遇到运营商 QOS 限速或阻断 UDP 时，客户端自动无缝切换至 Fake-TCP，无需改服务端配置。 |
-| **智能伪装 / 多端口预设** | 自动检测 443 端口占用并推荐最优模式 | **模式 1（默认）**：`:443` + `look = "quic"` + `look-site = "www.fastly.com:443"`，完美模拟 Chrome HTTP/3 & HTTPS 握手，主动探测者会被透明转发到真实支持 HTTP/3 + 0-RTT 的目标站点。<br>**模式 2**：`:15300-15307` 多端口跳跃 + 加密混淆，避免单端口限速/封锁，并发挥多路由 ECMP 优势。 |
+| **智能伪装 / 多端口预设 (`tsubasa mode`)** | 自动检测 443 端口占用，装后免重装随时切换 | **模式 1（默认）**：`:443` + `look = "quic"` + `look-site = "www.fastly.com:443"`，完美模拟 Chrome HTTP/3 & HTTPS 握手，主动探测者会被透明转发到真实支持 HTTP/3 + 0-RTT 的目标站点。<br>**模式 2**：`:15300-15307` 多端口跳跃 + 加密混淆，避免单端口限速/封锁，并发挥多路由 ECMP 优势。<br>已安装后随时运行 `tsubasa mode` 即可免重装切换，自动保留原密码、IP 模式与多用户配置。 |
 | **自适应 FEC 纠错 (`fec = true`)** | 默认开启 | 启用 GF(256) 滑动窗口前向纠错 + HARQ 补发；无丢包线路几乎零开销，高丢包线路原地重建丢失数据包。 |
 | **多设备网关 (`gateway` + `multi`)** | 默认开启 | 自动配置转发、Open-Cone NAT（对游戏/P2P 友好）与 nftables flowtable 内核快速路径；退出服务时自动还原网络状态。 |
 | **防火墙自愈与防洪泛 (`firewall = true`)** | 自动安装 `nftables` 并启用 | 自动穿透本机 ufw / firewalld / nftables 放行规则，并在内核层对陌生包限速防 DDoS。 |
@@ -83,6 +83,11 @@ tsubasa
 ```bash
 # 仅安装/使用纯 IPv4（推荐，避免 IPv6 送中或风控）
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install -y --ip-mode ipv4
+
+# 已安装后免重装一键切换部署模式（QUIC 伪装 ↔ 多端口跳跃，自动保留密码/IP模式/多用户）
+tsubasa mode
+tsubasa mode multiport
+tsubasa mode quic --port 443 --sni www.fastly.com:443
 
 # 已安装后免重装一键切换 IP 协议（ipv4 / dual / ipv6）
 tsubasa ip ipv4

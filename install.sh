@@ -1558,8 +1558,8 @@ ${C_BOLD}${C_YELLOW}================ 重要提示 ================${C_RESET}
    - ${C_BOLD}最小暴露面（推荐默认）:${C_RESET} 在云厂商控制台放行 ${C_GREEN}UDP ${port_spec}${C_RESET} 与 ${C_GREEN}TCP ${port_spec}${C_RESET} (transport=auto 同时支持 UDP 与 Fake-TCP)。
    - ${C_BOLD}进阶抗阻断（可选）:${C_RESET} 如确认本机 ${C_CYAN}10000-32767${C_RESET} 端口段无其他需隐藏的公网 UDP 服务，可额外放行 ${C_CYAN}UDP 10000-32767${C_RESET} 以激活 v313.33+ 空闲端口 1 秒逃逸与多端口自动扩容。
 2. ${C_BOLD}推荐客户端:${C_RESET}
-   强烈推荐使用最新版官方客户端 ${C_CYAN}yamabiko (v313.43+)${C_RESET} (https://github.com/AFK-in-RL/yamabiko)
-   双端升至 v313.43+ 可同时开启高速 TCP 流模式 + 0-RTT DNS 投机建连（首屏省 1 个 RTT）！
+   - 官方客户端: ${C_CYAN}yamabiko (v313.43+)${C_RESET} (https://github.com/AFK-in-RL/yamabiko) — Windows/macOS/Linux，双端升至 v313.43+ 开启 0-RTT DNS 与高速 streams 模式
+   - 社区原生客户端: ${C_CYAN}yamabiko-slugger${C_RESET} (https://github.com/theslugger/yamabiko-slugger) — 更新及时、轻量原生，覆盖 macOS / iOS / Android / Windows
 3. ${C_BOLD}日常运维快捷命令:${C_RESET}
    - 打开管理菜单: ${C_GREEN}tsubasa${C_RESET}
    - 切换部署模式: ${C_GREEN}tsubasa mode${C_RESET}     (QUIC 伪装 ↔ 多端口跳跃，免重装)

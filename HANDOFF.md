@@ -16,8 +16,9 @@
 
 ### 仓库文件结构
 
-- [`install.sh`](./install.sh) — 核心一键安装 / 升级 / 卸载与运维管理脚本（单文件自包含，纯 `LF` 换行，权限 `100755`）
-- [`README.md`](./README.md) — 中文 Wiki 文档、一键命令汇总与最佳实践说明
+- [`install.sh`](./install.sh) — 核心一键安装 / 升级 / 调优 / 卸载与运维管理脚本（单文件自包含，纯 `LF` 换行，权限 `100755`）
+- [`README.md`](./README.md) — 英文默认主页文档（顶部提供一键切换中文版链接，含 `yamabiko` 与社区客户端 `yamabiko-slugger` 推荐）
+- [`README.zh-CN.md`](./README.zh-CN.md) — 中文 Wiki 文档、一键命令汇总与最佳实践说明（顶部提供切换英文版链接）
 - [`HANDOFF.md`](./HANDOFF.md) — 本文档（架构决策、变更记录、排错经验与后续规划）
 - [`templates/exit.toml.template`](./templates/exit.toml.template) — 服务端最佳配置参考模板
 - [`templates/tsubasa-tun.service`](./templates/tsubasa-tun.service) — 官方加固 systemd 服务单元参考
@@ -34,7 +35,8 @@
 | `dd26ab5` | `v1.0.1` | 根据真实 VPS 部署日志修复两处问题：① 颜色变量改为 Bash ANSI-C 转义 `$'\033[...'`，消除 heredoc 与 `%s` 中的 `\033` 字面量乱码；② 新增 `read_env_password()` 安全读取密码，修复 `source /etc/tsubasa/tun.env` 时因无引号 `TSUBASA_FLAGS=-config /etc/tsubasa/exit.toml` 触发 `Permission denied` 报错。 |
 | `b465986` | `v1.1.0` | 新增 **IP 协议模式选择**（`ipv4` / `dual` / `ipv6`，默认改为 `ipv4`）与免重装一键切换命令 `tsubasa ip`；通过 systemd drop-in 进程级屏蔽 IPv6 解决纯 Go 二进制强制优先走 IPv6 的问题。 |
 | `4f8a1ed` | `v1.2.0` | ① 修复安装向导与 `tsubasa ip` 中 IP 协议模式（及预设/站点）输入提示仅显示数字编号的问题，改用高亮 `printf` 菜单并在提示行直接标注编号含义与增加非法输入重选；② 新增免重装一键切换部署预设模式命令 `tsubasa mode [quic\|multiport]` 及交互菜单项（自动保留原密码、IP 模式、`peers.toml` 与限速配置，先 `-check` 验证临时配置再原子替换）；③ 修复 `detect_public_ipv6()` 在 `set -e` 下可能返回非零退出码及 `is_interactive()` 的 `/dev/tty` 探测逻辑。 |
-| `v1.3.0` | `v1.3.0` | 对照上游 `v313.43` 源码完成网络极限调优与安全加固：① 全面升级 `/etc/sysctl.d/99-tsubasa.conf`（64MB/内存自适应 TCP/UDP 缓冲、`tcp_slow_start_after_idle=0`、`tcp_fastopen=3`、`netdev_budget`/`somaxconn`、内存自适应 `nf_conntrack` 扩容与短超时回收、`ip_local_port_range=32768 65535` 严格避让 `10000-32767` 逃逸端口池、IPv6 `accept_ra=2` 防 SLAAC 断网）；② 新增现役出口网卡即时调优（`tc qdisc replace ... root fq` 免重启生效 + `ethtool -K` 启用 UDP GSO/GRO 卸载）与 systemd `perf.conf` drop-in（自适应 `Nice=-10` + `ExecStartPre=-/usr/local/bin/tsubasa tune nic`）；③ 专门安全加固：移除高危 `route_localnet=1`（防 CVE-2020-8558）、增加 `tcp_syncookies`/禁 ICMP 重定向与源路由、修复 `save_meta()` 单引号转义防注入、增加参数白名单校验、SHA256 校验改为 Fail-Closed、`exit.toml` 权限收紧为 `640`；④ 新增 SSH 独立入口 `tsubasa tune [auto\|high\|lite\|nic\|status\|reset]`、QUIC 动态多站点 SNI（默认留空 `look-site`）与 `--conn-window` 支持。 |
+| `5631dae` | `v1.3.0` | 对照上游 `v313.43` 源码完成网络极限调优与安全加固：① 全面升级 `/etc/sysctl.d/99-tsubasa.conf`（64MB/内存自适应 TCP/UDP 缓冲、`tcp_slow_start_after_idle=0`、`tcp_fastopen=3`、`netdev_budget`/`somaxconn`、内存自适应 `nf_conntrack` 扩容与短超时回收、`ip_local_port_range=32768 65535` 严格避让 `10000-32767` 逃逸端口池、IPv6 `accept_ra=2` 防 SLAAC 断网）；② 新增现役出口网卡即时调优（`tc qdisc replace ... root fq` 免重启生效 + `ethtool -K` 启用 UDP GSO/GRO 卸载）与 systemd `perf.conf` drop-in（自适应 `Nice=-10` + `ExecStartPre=-/usr/local/bin/tsubasa tune nic`）；③ 专门安全加固：移除高危 `route_localnet=1`（防 CVE-2020-8558）、增加 `tcp_syncookies`/禁 ICMP 重定向与源路由、修复 `save_meta()` 单引号转义防注入、增加参数白名单校验、SHA256 校验改为 Fail-Closed、`exit.toml` 权限收紧为 `640`；④ 新增 SSH 独立入口 `tsubasa tune [auto\|high\|lite\|nic\|status\|reset]`、QUIC 动态多站点 SNI（默认留空 `look-site`）与 `--conn-window` 支持。 |
+| `docs` | `v1.3.0` | 将仓库默认主页 `README.md` 切换为英文版并新增 `README.zh-CN.md` 中英文互切入口；在文档与脚本推荐客户端中补充原生多平台社区客户端 [theslugger/yamabiko-slugger](https://github.com/theslugger/yamabiko-slugger)。 |
 
 ---
 

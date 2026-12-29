@@ -1,69 +1,73 @@
-# tsubasa_wiki — tsubasa 一键安装、升级、卸载与最佳实践脚本
+# tsubasa_wiki — One-Click Installer, Zero-Downtime Upgrader, Kernel Tuner & Best-Practice Script for tsubasa
 
-面向 **[AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)** 的 Linux 服务端一键部署与运维脚本。  
-安装时自动按官方最新特性将 `tsubasa-tun` 调优至**最佳可用状态**，并支持**一键安装、一键无感升级最新内核、一键彻底卸载**以及多用户热重载管理。
+<p>
+  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
-> **关于原项目**：`tsubasa` 是一款专为高丢包、乱序、特定包长丢弃或 UDP 受限线路打造的抗丢包隧道与 VPN（采用自适应 GF(256) 滑动窗口 FEC + HARQ、多路径优选、TCP 流模式、X25519 + Argon2id + ML-KEM-768 后量子混合加密、Chrome HTTP/3 QUIC 伪装及 UDP/Fake-TCP 自动切换）。  
-> 原项目遵循 [PolyForm Noncommercial License 1.0.0](https://github.com/AFK-in-RL/tsubasa/blob/main/LICENSE)（非商业用途免费）。
+A self-contained Linux server deployment, kernel/NIC optimization, and operations toolkit for **[AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)**.  
+Out of the box, it configures `tsubasa-tun` to its **best-performing, hardened production state** and provides **one-click install, zero-downtime kernel upgrade, standalone network/security tuning (`tsubasa tune`), multi-user hot reload, and clean uninstall**.
+
+> **About upstream `tsubasa`**: `tsubasa` is a high-loss-resistant tunnel & full-IP VPN built for lossy, reordered, packet-size-filtered, or UDP-throttled networks (adaptive GF(256) sliding-window FEC + HARQ, multi-path selection, end-to-end TCP `streams` mode, X25519 + Argon2id + ML-KEM-768 post-quantum hybrid crypto, Chrome HTTP/3 QUIC disguise, and UDP/Fake-TCP auto failover).  
+> Upstream is licensed under the [PolyForm Noncommercial License 1.0.0](https://github.com/AFK-in-RL/tsubasa/blob/main/LICENSE) (free for noncommercial use).
 
 ---
 
-## 一键命令
+## Quick Start (One-Click Commands)
 
-### 1. 一键安装（交互式向导，默认配置到最佳状态）
+### 1. One-Click Install (Interactive Wizard, Best-Practice Defaults)
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install
 ```
 
-全自动无人值守一键安装（全部采用最佳默认参数）：
+Fully unattended installation using optimal defaults:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install -y
 ```
 
-### 2. 一键升级到最新内核（严格校验 + 无感热重载不断线）
+### 2. Zero-Downtime Upgrade to Latest Release (SHA256 Verified + `SIGHUP` Hot Reload)
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) upgrade
 ```
 
-已安装后直接输入快捷命令即可：
+Once installed, simply run the shortcut command:
 
 ```bash
 tsubasa upgrade
 ```
 
-### 3. 一键彻底卸载
+### 3. Clean Uninstall
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) uninstall
 ```
 
-或免确认直接彻底清理：
+Or non-interactive uninstall:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) uninstall -y
 ```
 
-### 4. 一键网络内核调优（可独立运行，无需重装）
+### 4. Standalone Linux Network & Security Tuning (No Reinstall Required)
 
 ```bash
-# 交互式查看当前内核网络参数并一键调优（无需安装 tsubasa 也可直接运行）
+# Run directly on any Linux VPS (works even without installing tsubasa)
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) tune
 
-# 已安装后直接使用快捷命令
-tsubasa tune              # 交互式菜单（智能自适应 / 满血 64MB / 轻量 8MB / 网卡加速 / 体检 / 恢复默认）
-tsubasa tune auto         # 智能按内存自适配（≥1.5GB 自动 64MB 满血 + 网卡 GSO/GRO + conntrack + 安全加固）
-tsubasa tune high         # 强制 64MB 满血高性能调优（高带宽/高延迟专线推荐）
-tsubasa tune lite         # 轻量 8MB 保守调优（极低内存小鸡/容器）
-tsubasa tune nic          # 仅刷新现役出口网卡 fq 队列与 UDP GSO/GRO 卸载
-tsubasa tune status       # 查看内核参数、现役网卡加速、丢包统计与安全提示
+# Shortcut commands after installation
+tsubasa tune              # Interactive wizard (auto / high 64MB / lite 8MB / nic / status / reset)
+tsubasa tune auto         # Memory-adaptive tuning (>=1.5GB -> 64MB buffers + NIC GSO/GRO + conntrack + hardening)
+tsubasa tune high         # Force full 64MB TCP/UDP buffers (recommended for high-BDP / high-bandwidth links)
+tsubasa tune lite         # Conservative 8MB profile (for low-RAM containers / small VPSes)
+tsubasa tune nic          # Refresh active WAN NIC fq qdisc & UDP GSO/GRO offloads only
+tsubasa tune status       # Inspect live kernel sysctls, NIC offload, rx_dropped & security warnings
 ```
 
-### 5. 打开交互式运维面板
+### 5. Interactive Operations Panel
 
-安装完成后，在终端随时输入以下命令即可呼出完整管理面板（状态查看、导出订阅链接、模式/IP 切换、网络内核一键调优、多用户管理、热重载、实时日志等）：
+After installation, run `tsubasa` anytime in SSH to open the management menu (status & health check, subscription link export, preset/IP mode switching, one-click network tuning, multi-user `peers.toml` management, hot reload, live logs, etc.):
 
 ```bash
 tsubasa
@@ -71,73 +75,74 @@ tsubasa
 
 ---
 
-## 为什么安装后即“最好用的状态”？
+## Why Is It Ready for Peak Performance Out of the Box?
 
-本脚本严格对照 `AFK-in-RL/tsubasa` 官方最新内核架构与实测文档，在安装时自动完成以下关键配置与系统调优：
+Every default is verified directly against the latest `AFK-in-RL/tsubasa` (`v313.43`) source code:
 
-| 优化项 | 自动配置内容 | 带来的效果 |
+| Feature | Automated Configuration | Real-World Impact |
 | :--- | :--- | :--- |
-| **TCP 流模式 (`streams = true`)** | 默认强制开启 | **最核心提速开关**。搭配官方客户端 **[yamabiko](https://github.com/AFK-in-RL/yamabiko)** 时，TCP 走端到端可靠流而非隧道内二次重传，在 5%~20% 丢包线路下可稳定跑出 **85%+ 带宽**（不开启则可能仅剩 10~50%）。 |
-| **双传输自适应 (`transport = "auto"`)** | 同时监听 UDP 与 Fake-TCP | 日常走低开销 UDP；遇到运营商 QOS 限速或阻断 UDP 时，客户端自动无缝切换至 Fake-TCP，无需改服务端配置。 |
-| **智能伪装 / 多端口预设 (`tsubasa mode`)** | 自动检测 443 端口占用，装后免重装随时切换 | **模式 1（默认）**：`:443` + `look = "quic"`，默认采用 `v313.33+` **动态多站点 SNI**（留空 `look-site`，自动适配客户端多路径 16 个 HTTP/3 站点与 1 秒阻断逃逸），也支持固定回落站点。<br>**模式 2**：`:15300-15307` 多端口跳跃 + 加密混淆，避免单端口限速/封锁，并发挥多路由 ECMP 优势。<br>已安装后随时运行 `tsubasa mode` 即可免重装切换，自动保留原密码、IP 模式与多用户配置。 |
-| **自适应 FEC 纠错 (`fec = true`)** | 默认开启 | 启用 GF(256) 滑动窗口前向纠错 + HARQ 补发；无丢包线路几乎零开销，高丢包线路原地重建丢失数据包。 |
-| **多设备网关 (`gateway` + `multi`)** | 默认开启 | 自动配置转发、Open-Cone NAT（对游戏/P2P 友好）与 nftables flowtable 内核快速路径；退出服务时自动还原网络状态。 |
-| **防火墙自愈与防洪泛 (`firewall = true`)** | 自动安装 `nftables` 并启用 | 自动穿透本机 ufw / firewalld / nftables 放行规则，并在内核层对陌生包限速防 DDoS。 |
-| **Linux 内核与网卡全面调优 + 安全加固 (`tsubasa tune`)** | 写入 `/etc/sysctl.d/99-tsubasa.conf` + 现役网卡即时生效 + systemd `Nice=-10` | ① **吞吐与低延迟**：自动开启 **fq + BBR**（含现役网卡即时 `tc qdisc replace` 免重启生效）、**64MB/内存自适应** TCP/UDP 缓冲、`tcp_slow_start_after_idle=0`、`tcp_fastopen=3`、网卡 UDP GSO/GRO（`tx-udp-segmentation` / `rx-udp-gro-forwarding`）卸载、`nf_conntrack` 扩容与短超时回收，且 `ip_local_port_range=32768 65535` 严格避开 `tsubasa` 空闲逃逸端口段 (`10000-32767`)。<br>② **安全与防踩坑**：启用 `tcp_syncookies`、`tcp_rfc1337`、禁用 ICMP 重定向与源路由、**拒绝开启高危 `route_localnet=1`**（防 CVE-2020-8558）；IPv6 转发前自动配 `accept_ra=2` 防 SLAAC 断网；SHA256 校验默认严格失败中止（Fail-Closed）。 |
-| **安全凭证隔离** | 强随机密码存于 `/etc/tsubasa/tun.env` (`600`) | 密码不出现在 `ps` 进程列表中，也不明文写在 `exit.toml` 中，分享配置更安全。 |
-| **零中断内核升级** | 原子替换 + `-check` 预检 + `SIGHUP` 热重载 | 升级前自动校验 SHA256 与配置兼容性（失败自动回滚）；通过 `systemctl reload tsubasa-tun` 平滑交接内核，**不断开客户端现有 TCP 连接**。 |
-| **IP 协议自由切换 (`--ip-mode` / `tsubasa ip`)** | 安装可选、装后免重装随时切换 | 支持 **仅 IPv4（默认推荐）**、**IPv4+IPv6 双栈**、**IPv6 优先接入** 三种模式。纯 IPv4 模式通过 systemd 进程级 `RestrictAddressFamilies=~AF_INET6` 强制 `tsubasa-tun`（含 `streams` 纯 Go 解析器）全部走 IPv4，彻底避免双栈 VPS 优先走 IPv6 导致的送中或流媒体/AI 风控，且**不影响宿主机自身 IPv6**。 |
-| **一键导出客户端链接** | 调用官方 `tsubasa-tun -link` | 安装结束立即输出可直接粘贴进 `yamabiko` 面板的 `tsubasa://...` 链接及 `yamabiko.toml` 片段。 |
+| **TCP Streams Mode (`streams = true`)** | Enabled by default | **Biggest throughput multiplier.** With compatible clients such as **[yamabiko](https://github.com/AFK-in-RL/yamabiko)** or **[yamabiko-slugger](https://github.com/theslugger/yamabiko-slugger)**, TCP runs as end-to-end reliable streams instead of TCP-over-TCP, sustaining **85%+ line rate even under 5%–20% packet loss** (plus 0-RTT speculative DNS on `v313.43+`). |
+| **Dual Transport (`transport = "auto"`)** | Listens on UDP + Fake-TCP | Uses low-overhead UDP normally; seamlessly switches to Fake-TCP whenever ISPs throttle or block UDP, with zero server reconfiguration. |
+| **Smart Disguise / Multi-Port Presets (`tsubasa mode`)** | Auto-detects port `443`; hot-switchable anytime | **Preset 1 (Default — `quic`)**: `:443` + `look = "quic"` with `v313.33+` **dynamic multi-SNI** (empty `look-site`, automatically following clients' 16 vetted HTTP/3 sites and ~1s port-escape failover), or a fixed fallback site.<br>**Preset 2 (`multiport`)**: `:15300-15307` port range + encrypted obfuscation to bypass per-port throttling and leverage ECMP.<br>Run `tsubasa mode` anytime to switch without reinstalling (preserves passwords, IP mode & `peers.toml`). |
+| **Adaptive FEC + HARQ (`fec = true`)** | Enabled by default | GF(256) sliding-window FEC + HARQ: near-zero overhead on clean links, in-place packet reconstruction on lossy routes. |
+| **Multi-Client Gateway (`gateway` + `multi`)** | Enabled by default | Auto-configures forwarding, Open-Cone NAT (gaming/P2P friendly), and `nftables` flowtable fast-path; cleanly reverted on service stop. |
+| **Firewall & Flood Shield (`firewall = true`)** | Installs `nftables` & enables kernel rate-limiting | Auto-punches host `ufw`/`firewalld`/`nftables` rules and rate-limits stranger floods in-kernel before packets hit userspace. |
+| **Kernel & NIC Tuning + Security Hardening (`tsubasa tune`)** | `/etc/sysctl.d/99-tsubasa.conf` + live NIC `fq`/GSO/GRO + systemd `Nice=-10` | **Speed & stability**: enables **fq + BBR** (including immediate `tc qdisc replace` on the active WAN NIC without reboot), **64MB / memory-adaptive** TCP & UDP buffers, `tcp_slow_start_after_idle=0`, `tcp_fastopen=3`, NIC UDP GSO/GRO (`tx-udp-segmentation` / `rx-udp-gro-forwarding`), memory-adaptive `nf_conntrack` scaling & short timeouts, and `ip_local_port_range=32768 65535` (strictly clear of `tsubasa`'s `10000–32767` free escape ports).<br>**Security**: enables `tcp_syncookies`, `tcp_rfc1337`, disables ICMP redirects & source routing, **never enables `route_localnet=1`** (prevents CVE-2020-8558), sets IPv6 `accept_ra=2` before forwarding to avoid SLAAC route loss, and enforces fail-closed SHA256 verification. |
+| **Credential Isolation** | Strong random PSK in `/etc/tsubasa/tun.env` (`600`) | Password never appears in `ps` or `exit.toml` (`640`), keeping configs safe to share. |
+| **Zero-Downtime Upgrade** | Atomic binary swap + `-check` + `SIGHUP` reload | Verifies SHA256 (fail-closed) and validates config with `-check` (auto-rollback on failure); reloads via `systemctl reload tsubasa-tun` **without dropping open TCP streams**. |
+| **Flexible IP Protocol Mode (`--ip-mode` / `tsubasa ip`)** | Selectable at install & switchable anytime | Supports **IPv4-only (default recommended)**, **Dual-stack (`dual`)**, and **IPv6-first (`ipv6`)**. IPv4-only uses systemd `RestrictAddressFamilies=~AF_INET6` to force `tsubasa-tun` (including Go's pure-Go resolver) strictly onto IPv4 **without affecting the host's own IPv6**. |
+| **Instant Client Links** | Wraps official `tsubasa-tun -link` | Outputs ready-to-paste `tsubasa://...` subscription links and a `yamabiko.toml` snippet right after install. |
 
 ---
 
-## 高级命令行参数
+## Advanced CLI Options
 
-支持通过参数进行全自动化定制（适合批量部署与 CI/CD）：
+All options support scripted / CI-friendly unattended runs:
 
 ```bash
-# 仅安装/使用纯 IPv4（推荐，避免 IPv6 送中或风控）
+# Unattended install with IPv4-only mode (recommended to avoid IPv6 geo-routing / blocks)
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install -y --ip-mode ipv4
 
-# 安装时强制启用 64MB 满血网络内核调优（默认 auto 按内存自适应，也可选 lite / skip）
+# Install with forced 64MB high-performance kernel tuning (default: auto; also supports lite / skip)
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install -y --tune high
 
-# 独立一键网络内核调优（无需安装 tsubasa 也可直接用于中转机或普通 VPS）
+# Standalone one-click kernel & NIC tuning (works on relays or any Linux VPS)
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) tune high
 
-# 已安装后免重装一键切换部署模式（QUIC 伪装 ↔ 多端口跳跃，自动保留密码/IP模式/多用户）
+# Switch deployment preset without reinstalling (preserves password / IP mode / peers)
 tsubasa mode
 tsubasa mode multiport
-tsubasa mode quic --port 443 --sni www.fastly.com:443
+tsubasa mode quic --port 443 --sni auto
 
-# 已安装后免重装一键切换 IP 协议（ipv4 / dual / ipv6）
+# Switch IP protocol mode without reinstalling (ipv4 / dual / ipv6)
 tsubasa ip ipv4
 tsubasa ip dual
 tsubasa ip ipv6
 
-# 使用自定义域名、指定端口段与端口限速保护，静默安装
+# Unattended multi-port install with custom domain, rate cap & high-BDP stream window
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install -y \
   --mode multiport \
   --port 15300-15307 \
   --host vpn.example.com \
-  --max-rate 500M
+  --max-rate 450M \
+  --conn-window 128M
 
-# 使用 QUIC 伪装模式并自定义回落站点
+# Unattended QUIC disguise install with a fixed fallback site
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install -y \
   --mode quic \
   --port 443 \
-  --sni developer.mozilla.org:443 \
+  --sni www.fastly.com:443 \
   --host vps.example.com
 
-# 网络访问 GitHub 较慢时，可指定加速镜像前缀（安装与后续升级均会自动复用）
+# Use a GitHub mirror prefix (automatically saved and reused for future upgrades)
 bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install \
   --mirror https://gh-proxy.com/
 
-# 卸载但保留 /etc/tsubasa 配置文件
+# Uninstall while preserving /etc/tsubasa config directory
 tsubasa uninstall -y --keep-config
 ```
 
-查看全部可用参数：
+Show all flags and subcommands:
 
 ```bash
 tsubasa --help
@@ -145,38 +150,50 @@ tsubasa --help
 
 ---
 
-## 客户端连接指南（强烈推荐 yamabiko）
+## Recommended Clients
 
-1. 前往官方客户端仓库下载 **[yamabiko](https://github.com/AFK-in-RL/yamabiko/releases)**（支持 Windows / macOS / Linux，带桌面面板、智能分流与高速流模式）。
-2. 在服务端运行 `tsubasa link` 获取 `tsubasa://...` 链接。
-3. 打开 `yamabiko` 桌面面板直接粘贴导入即可连接。
-4. 在 `yamabiko` 日志中确认看到 **`the exit takes streams`**，即表示已成功开启高速 TCP 流模式。
+Choose the client that best fits your devices — both support `tsubasa` Wire Protocol v2, `tsubasa://` subscription links, and high-speed `streams` mode:
 
-> **云厂商安全组提醒**：
-> - **最小暴露面（推荐默认）**：在云厂商（AWS、GCP、Oracle、阿里云、腾讯云等）控制台放行所选端口即可（默认 **UDP 443 + TCP 443**，或多端口模式下的 **UDP/TCP 15300-15307**）。
-> - **进阶抗阻断（可选）**：如确认本机 `10000-32767` 端口段没有其他需隐藏的公网 UDP 服务，可额外放行 **UDP 10000-32767**，以激活 `v313.33+` 的空闲端口 1 秒阻断逃逸与自动多端口扩容。
+| Client | Platforms | Highlights |
+| :--- | :--- | :--- |
+| **[AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko/releases)** *(Official)* | Windows · macOS · Linux | Official companion client by the `tsubasa` author. First to receive latest upstream features (e.g., `v313.43` 0-RTT speculative DNS, dynamic 16-site SNI rotation, desktop control panel, smart routing & TUN/SOCKS modes). |
+| **[theslugger/yamabiko-slugger](https://github.com/theslugger/yamabiko-slugger)** *(Recommended Community Client)* | **macOS · iOS (<15 MiB) · Android · Windows** | Fast-updating, well-crafted independent native multi-platform client (Swift + C SIMD on Apple, pure Kotlin/JVM on Android, Rust + GPUI on Windows — zero Go runtime / zero Electron). Tracks upstream Wire Protocol v2 & `v313.33+` features closely; ideal for iOS/Android mobile devices and lightweight native desktop use. |
+
+### Quick Connection Steps
+
+1. Download your preferred client above (**[yamabiko](https://github.com/AFK-in-RL/yamabiko/releases)** or **[yamabiko-slugger](https://github.com/theslugger/yamabiko-slugger/releases)**).
+2. Run `tsubasa link` on your server to print your `tsubasa://...` subscription link.
+3. Paste/import the link directly into the client panel and connect.
+4. Confirm `streams` mode is active (in `yamabiko` logs: **`the exit takes streams`**) for maximum throughput over lossy links.
+
+> **Cloud Firewall / Security Group Notes**:
+> - **Minimum exposure (recommended default)**: Open only your chosen listening port in your cloud provider's security group (default **UDP 443 + TCP 443**, or **UDP/TCP 15300-15307** in multi-port mode).
+> - **Optional anti-blocking escape (`v313.33+`)**: Only if you have confirmed no other sensitive public UDP services bind `0.0.0.0` in `10000-32767`, you may additionally allow **UDP 10000-32767** to activate ~1-second free-port escape and automatic multi-port fan-out.
 
 ---
 
-## 仓库目录结构
+## Repository Structure
 
 ```text
 tsubasa_wiki/
-├── install.sh                    # 核心一键安装 / 升级 / 卸载与运维管理脚本（单文件自包含）
-├── README.md                     # 中文 Wiki 使用文档与最佳实践说明
+├── install.sh                    # Self-contained install / upgrade / tune / uninstall script
+├── README.md                     # English documentation (default)
+├── README.zh-CN.md               # Simplified Chinese documentation (简体中文文档)
+├── HANDOFF.md                    # Architecture decisions, changelog & maintenance notes
 └── templates/
-    ├── exit.toml.template        # 服务端最佳配置参考模板
-    ├── tsubasa-tun.service       # 官方加固 systemd 单元参考
-    └── 99-tsubasa.conf           # Linux 内核网络全面调优参考模板（64MB 缓冲 / BBR / TCP / 转发）
+    ├── exit.toml.template        # Best-practice server configuration template
+    ├── tsubasa-tun.service       # Hardened systemd unit reference
+    └── 99-tsubasa.conf           # Comprehensive Linux kernel tuning & hardening template
 ```
 
-## 系统要求
+## System Requirements
 
-- **操作系统**：Linux（支持 `systemd`，推荐 Debian 11/12/13、Ubuntu 20.04/22.04/24.04、Rocky/Alma/RHEL 8/9+）
-- **CPU 架构**：`amd64` (`x86_64`) 或 `arm64` (`aarch64`)（拥有 AVX-512 + GFNI + VAES 指令集的 CPU 性能最佳，可用 `tsubasa status` 查看 `fec gfni512` 状态）
-- **内核条件**：具备 `/dev/net/tun` 设备与 `root` 权限（OpenVZ / LXC 容器需先在面板开启 TUN/TAP）
+- **OS**: Linux with `systemd` (Debian 11/12/13, Ubuntu 20.04/22.04/24.04, Rocky/Alma/RHEL 8/9+ recommended)
+- **Architecture**: `amd64` (`x86_64`) or `arm64` (`aarch64`) — CPUs with AVX-512 + GFNI + VAES achieve peak crypto/FEC speed (check `fec gfni512` via `tsubasa status`)
+- **Kernel**: `/dev/net/tun` and `root` privileges (enable TUN/TAP in your VPS panel for OpenVZ/LXC containers)
 
-## 致谢与许可
+## Credits & License
 
-- 原项目：[AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 与 [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko)
-- 本仓库中的一键安装脚本与中文文档仅供学习与个人部署便利；`tsubasa` 本身受其原仓库 `PolyForm-Noncommercial-1.0.0` 许可证约束。
+- Upstream projects: [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) and [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko)
+- Community native client: [theslugger/yamabiko-slugger](https://github.com/theslugger/yamabiko-slugger) (independent unofficial client, PolyForm Noncommercial 1.0.0)
+- The scripts and documentation in this repository are provided for learning and personal deployment convenience; `tsubasa` itself is governed by its upstream `PolyForm-Noncommercial-1.0.0` license.

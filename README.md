@@ -46,9 +46,24 @@ bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/i
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) uninstall -y
 ```
 
-### 4. 打开交互式运维面板
+### 4. 一键网络内核调优（可独立运行，无需重装）
 
-安装完成后，在终端随时输入以下命令即可呼出完整管理面板（状态查看、导出订阅链接、多用户管理、热重载、实时日志等）：
+```bash
+# 交互式查看当前内核网络参数并一键调优（无需安装 tsubasa 也可直接运行）
+bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) tune
+
+# 已安装后直接使用快捷命令
+tsubasa tune              # 交互式菜单（智能自适应 / 满血 64MB / 轻量 8MB / 网卡加速 / 体检 / 恢复默认）
+tsubasa tune auto         # 智能按内存自适配（≥1.5GB 自动 64MB 满血 + 网卡 GSO/GRO + conntrack + 安全加固）
+tsubasa tune high         # 强制 64MB 满血高性能调优（高带宽/高延迟专线推荐）
+tsubasa tune lite         # 轻量 8MB 保守调优（极低内存小鸡/容器）
+tsubasa tune nic          # 仅刷新现役出口网卡 fq 队列与 UDP GSO/GRO 卸载
+tsubasa tune status       # 查看内核参数、现役网卡加速、丢包统计与安全提示
+```
+
+### 5. 打开交互式运维面板
+
+安装完成后，在终端随时输入以下命令即可呼出完整管理面板（状态查看、导出订阅链接、模式/IP 切换、网络内核一键调优、多用户管理、热重载、实时日志等）：
 
 ```bash
 tsubasa
@@ -64,11 +79,11 @@ tsubasa
 | :--- | :--- | :--- |
 | **TCP 流模式 (`streams = true`)** | 默认强制开启 | **最核心提速开关**。搭配官方客户端 **[yamabiko](https://github.com/AFK-in-RL/yamabiko)** 时，TCP 走端到端可靠流而非隧道内二次重传，在 5%~20% 丢包线路下可稳定跑出 **85%+ 带宽**（不开启则可能仅剩 10~50%）。 |
 | **双传输自适应 (`transport = "auto"`)** | 同时监听 UDP 与 Fake-TCP | 日常走低开销 UDP；遇到运营商 QOS 限速或阻断 UDP 时，客户端自动无缝切换至 Fake-TCP，无需改服务端配置。 |
-| **智能伪装 / 多端口预设 (`tsubasa mode`)** | 自动检测 443 端口占用，装后免重装随时切换 | **模式 1（默认）**：`:443` + `look = "quic"` + `look-site = "www.fastly.com:443"`，完美模拟 Chrome HTTP/3 & HTTPS 握手，主动探测者会被透明转发到真实支持 HTTP/3 + 0-RTT 的目标站点。<br>**模式 2**：`:15300-15307` 多端口跳跃 + 加密混淆，避免单端口限速/封锁，并发挥多路由 ECMP 优势。<br>已安装后随时运行 `tsubasa mode` 即可免重装切换，自动保留原密码、IP 模式与多用户配置。 |
+| **智能伪装 / 多端口预设 (`tsubasa mode`)** | 自动检测 443 端口占用，装后免重装随时切换 | **模式 1（默认）**：`:443` + `look = "quic"`，默认采用 `v313.33+` **动态多站点 SNI**（留空 `look-site`，自动适配客户端多路径 16 个 HTTP/3 站点与 1 秒阻断逃逸），也支持固定回落站点。<br>**模式 2**：`:15300-15307` 多端口跳跃 + 加密混淆，避免单端口限速/封锁，并发挥多路由 ECMP 优势。<br>已安装后随时运行 `tsubasa mode` 即可免重装切换，自动保留原密码、IP 模式与多用户配置。 |
 | **自适应 FEC 纠错 (`fec = true`)** | 默认开启 | 启用 GF(256) 滑动窗口前向纠错 + HARQ 补发；无丢包线路几乎零开销，高丢包线路原地重建丢失数据包。 |
 | **多设备网关 (`gateway` + `multi`)** | 默认开启 | 自动配置转发、Open-Cone NAT（对游戏/P2P 友好）与 nftables flowtable 内核快速路径；退出服务时自动还原网络状态。 |
 | **防火墙自愈与防洪泛 (`firewall = true`)** | 自动安装 `nftables` 并启用 | 自动穿透本机 ufw / firewalld / nftables 放行规则，并在内核层对陌生包限速防 DDoS。 |
-| **Linux 内核网络调优** | 写入 `/etc/sysctl.d/99-tsubasa.conf` | 将 `net.core.rmem_max` / `wmem_max` 提升至 **8MB**（避免 Linux 默认 208KB 缓冲在大带宽突发下丢包），并自动开启 **fq + BBR** 加速出站 TCP。 |
+| **Linux 内核与网卡全面调优 + 安全加固 (`tsubasa tune`)** | 写入 `/etc/sysctl.d/99-tsubasa.conf` + 现役网卡即时生效 + systemd `Nice=-10` | ① **吞吐与低延迟**：自动开启 **fq + BBR**（含现役网卡即时 `tc qdisc replace` 免重启生效）、**64MB/内存自适应** TCP/UDP 缓冲、`tcp_slow_start_after_idle=0`、`tcp_fastopen=3`、网卡 UDP GSO/GRO（`tx-udp-segmentation` / `rx-udp-gro-forwarding`）卸载、`nf_conntrack` 扩容与短超时回收，且 `ip_local_port_range=32768 65535` 严格避开 `tsubasa` 空闲逃逸端口段 (`10000-32767`)。<br>② **安全与防踩坑**：启用 `tcp_syncookies`、`tcp_rfc1337`、禁用 ICMP 重定向与源路由、**拒绝开启高危 `route_localnet=1`**（防 CVE-2020-8558）；IPv6 转发前自动配 `accept_ra=2` 防 SLAAC 断网；SHA256 校验默认严格失败中止（Fail-Closed）。 |
 | **安全凭证隔离** | 强随机密码存于 `/etc/tsubasa/tun.env` (`600`) | 密码不出现在 `ps` 进程列表中，也不明文写在 `exit.toml` 中，分享配置更安全。 |
 | **零中断内核升级** | 原子替换 + `-check` 预检 + `SIGHUP` 热重载 | 升级前自动校验 SHA256 与配置兼容性（失败自动回滚）；通过 `systemctl reload tsubasa-tun` 平滑交接内核，**不断开客户端现有 TCP 连接**。 |
 | **IP 协议自由切换 (`--ip-mode` / `tsubasa ip`)** | 安装可选、装后免重装随时切换 | 支持 **仅 IPv4（默认推荐）**、**IPv4+IPv6 双栈**、**IPv6 优先接入** 三种模式。纯 IPv4 模式通过 systemd 进程级 `RestrictAddressFamilies=~AF_INET6` 强制 `tsubasa-tun`（含 `streams` 纯 Go 解析器）全部走 IPv4，彻底避免双栈 VPS 优先走 IPv6 导致的送中或流媒体/AI 风控，且**不影响宿主机自身 IPv6**。 |
@@ -83,6 +98,12 @@ tsubasa
 ```bash
 # 仅安装/使用纯 IPv4（推荐，避免 IPv6 送中或风控）
 bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install -y --ip-mode ipv4
+
+# 安装时强制启用 64MB 满血网络内核调优（默认 auto 按内存自适应，也可选 lite / skip）
+bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) install -y --tune high
+
+# 独立一键网络内核调优（无需安装 tsubasa 也可直接用于中转机或普通 VPS）
+bash <(curl -fsSL https://raw.githubusercontent.com/zepro911/tsubasa_wiki/main/install.sh) tune high
 
 # 已安装后免重装一键切换部署模式（QUIC 伪装 ↔ 多端口跳跃，自动保留密码/IP模式/多用户）
 tsubasa mode
@@ -131,7 +152,9 @@ tsubasa --help
 3. 打开 `yamabiko` 桌面面板直接粘贴导入即可连接。
 4. 在 `yamabiko` 日志中确认看到 **`the exit takes streams`**，即表示已成功开启高速 TCP 流模式。
 
-> **云厂商安全组提醒**：虽然 `tsubasa` 会自动管理 Linux 本机防火墙，但您仍需在云厂商（AWS、GCP、Oracle、阿里云、腾讯云等）控制台的**安全组 / 防火墙**中放行所选端口（默认 **UDP 443 + TCP 443**，或多端口模式下的 **UDP/TCP 15300-15307**）。
+> **云厂商安全组提醒**：
+> - **最小暴露面（推荐默认）**：在云厂商（AWS、GCP、Oracle、阿里云、腾讯云等）控制台放行所选端口即可（默认 **UDP 443 + TCP 443**，或多端口模式下的 **UDP/TCP 15300-15307**）。
+> - **进阶抗阻断（可选）**：如确认本机 `10000-32767` 端口段没有其他需隐藏的公网 UDP 服务，可额外放行 **UDP 10000-32767**，以激活 `v313.33+` 的空闲端口 1 秒阻断逃逸与自动多端口扩容。
 
 ---
 
@@ -144,7 +167,7 @@ tsubasa_wiki/
 └── templates/
     ├── exit.toml.template        # 服务端最佳配置参考模板
     ├── tsubasa-tun.service       # 官方加固 systemd 单元参考
-    └── 99-tsubasa.conf           # Linux 内核 UDP 缓冲与 BBR 优化参考
+    └── 99-tsubasa.conf           # Linux 内核网络全面调优参考模板（64MB 缓冲 / BBR / TCP / 转发）
 ```
 
 ## 系统要求

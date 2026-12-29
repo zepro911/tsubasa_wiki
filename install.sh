@@ -13,7 +13,8 @@
 #       * gateway = true + multi = true + firewall = true (开箱即用多设备网关与防洪泛)
 #       * 智能预设: QUIC/Chrome HTTP/3 伪装 (默认 443) 或 多端口跳跃抗丢包 (:15300-15307)
 #       * 自动检测双栈 IPv6 并配置隧道 IPv6 转发
-#       * 自动调优 Linux 内核 UDP 缓冲区 (8MB) 与 fq + BBR 拥塞控制
+#       * 自动调优 Linux 内核网络栈 (BBR + fq + 64MB/内存自适应 TCP/UDP 缓冲 + 转发优化)
+#       * 提供独立网络内核一键调优命令 `tsubasa tune` (auto/high/lite/status/reset)
 #       * 密码隔离在 /etc/tsubasa/tun.env (chmod 600)，不出现在 ps 进程参数中
 #       * 自动输出可直接粘贴进 yamabiko 的 tsubasa:// 订阅链接与配置片段
 #   - 一键升级到最新官方内核:
@@ -30,7 +31,7 @@ set -euo pipefail
 # ------------------------------------------------------------------------------
 # 全局常量
 # ------------------------------------------------------------------------------
-readonly SCRIPT_VERSION="1.2.0"
+readonly SCRIPT_VERSION="1.3.0"
 readonly UPSTREAM_REPO="AFK-in-RL/tsubasa"
 readonly WIKI_REPO="zepro911/tsubasa_wiki"
 readonly WIKI_RAW_URL="https://raw.githubusercontent.com/${WIKI_REPO}/main/install.sh"
@@ -49,6 +50,7 @@ readonly SERVICE_NAME="tsubasa-tun"
 readonly SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 readonly SERVICE_DROPIN_DIR="/etc/systemd/system/${SERVICE_NAME}.service.d"
 readonly IP_DROPIN_FILE="${SERVICE_DROPIN_DIR}/ip-family.conf"
+readonly PERF_DROPIN_FILE="${SERVICE_DROPIN_DIR}/perf.conf"
 readonly SYSCTL_FILE="/etc/sysctl.d/99-tsubasa.conf"
 readonly CONTROL_SOCK="/run/tsubasa-tun.sock"
 
@@ -59,16 +61,19 @@ ACTION=""
 ACTION_ARG=""
 AUTO_YES=0
 KEEP_CONFIG=0
+SKIP_VERIFY=0
 OPT_MODE=""            # quic | multiport
 OPT_IP_MODE=""         # ipv4 | dual | ipv6
 OPT_PORT=""            # 例如 443 或 15300-15307
-OPT_SNI=""             # 例如 www.fastly.com:443
+OPT_SNI=""             # 例如 auto (留空动态适配) 或 www.fastly.com:443
 OPT_PASSWORD=""
 OPT_HOST=""            # 服务器公网 IP 或域名
 OPT_MAX_RATE=""        # 例如 500M
+OPT_CONN_WINDOW=""     # 例如 128M (高 BDP 大内存机器可选)
+OPT_TUNE=""            # auto | high | lite | skip
 OPT_IPV6="auto"        # 兼容旧参数: auto | on | off
 OPT_C2C=0
-OPT_VERSION=""         # 指定版本号，例如 v313.05 或 313.05
+OPT_VERSION=""         # 指定版本号，例如 v313.43 或 313.43
 GH_PROXY="${GH_PROXY:-}"
 
 CLEANUP_PATHS=()
@@ -203,16 +208,46 @@ gen_password() {
     fi
 }
 
+# 单引号安全转义（用于写元数据文件，防止 source 时发生命令注入）
+sq_escape() {
+    local s="$1"
+    s="${s//$'\r'/}"
+    s="${s//$'\n'/}"
+    printf "'%s'" "${s//\'/\'\\\'\'}"
+}
+
+# 严格参数格式校验（防止配置文件或命令行元字符注入）
+validate_host_spec() {
+    local v="$1"
+    local re='^[]A-Za-z0-9._:[-]+$'
+    [[ -n "$v" && "$v" =~ $re ]]
+}
+
+validate_rate_spec() {
+    local v="$1"
+    [[ -z "$v" || "$v" =~ ^[0-9]+([.][0-9]+)?[kKmMgG]?$ ]]
+}
+
+validate_size_spec() {
+    local v="$1"
+    [[ -z "$v" || "$v" =~ ^[0-9]+[kKmMgG]?$ ]]
+}
+
+validate_url_prefix() {
+    local v="$1"
+    [[ -z "$v" || "$v" =~ ^https?://[A-Za-z0-9._:/-]+$ ]]
+}
+
 # 写元数据文件，供升级、切换 IP 协议与导出链接复用
 save_meta() {
     local host="$1" mode="$2" mirror="$3" ip_mode="${4:-${IP_MODE:-ipv4}}"
     mkdir -p "$CONFIG_DIR"
-    cat >"$META_FILE" <<EOF
-SERVER_HOST='${host}'
-PRESET_MODE='${mode}'
-IP_MODE='${ip_mode}'
-GH_PROXY_SAVED='${mirror}'
-EOF
+    {
+        printf 'SERVER_HOST=%s\n' "$(sq_escape "$host")"
+        printf 'PRESET_MODE=%s\n' "$(sq_escape "$mode")"
+        printf 'IP_MODE=%s\n' "$(sq_escape "$ip_mode")"
+        printf 'GH_PROXY_SAVED=%s\n' "$(sq_escape "$mirror")"
+    } >"$META_FILE"
     chmod 600 "$META_FILE"
 }
 
@@ -377,6 +412,40 @@ get_current_preset_mode() {
     fi
 }
 
+# 应用或移除 systemd 进程调度与网卡启动自愈 drop-in（升级主 unit 时保留）
+apply_perf_dropin() {
+    local enable="${1:-on}"
+    if [[ "$enable" == "off" ]]; then
+        rm -f "$PERF_DROPIN_FILE"
+        rmdir "$SERVICE_DROPIN_DIR" 2>/dev/null || true
+        if has_cmd systemctl && [[ -d /run/systemd/system ]]; then
+            systemctl daemon-reload 2>/dev/null || true
+        fi
+        return 0
+    fi
+
+    if ! has_cmd systemctl || [[ ! -d /run/systemd/system ]]; then
+        return 0
+    fi
+
+    local nice_line=""
+    if has_cmd nice && nice -n -10 true 2>/dev/null; then
+        nice_line="Nice=-10"
+    fi
+
+    mkdir -p "$SERVICE_DROPIN_DIR"
+    {
+        printf '# 由 tsubasa_wiki 生成：调度优先级与网卡 GSO/GRO 启动持久化\n'
+        printf '[Service]\n'
+        if [[ -n "$nice_line" ]]; then
+            printf '%s\n' "$nice_line"
+        fi
+        printf 'ExecStartPre=-%s tune nic\n' "$SHORTCUT_BIN"
+    } >"$PERF_DROPIN_FILE"
+    chmod 644 "$PERF_DROPIN_FILE"
+    systemctl daemon-reload 2>/dev/null || true
+}
+
 # 应用或移除 systemd 进程级 IP 协议限制（升级时不会被主 unit 覆盖，且不影响宿主机 IPv6）
 apply_ip_family_dropin() {
     local ip_mode="$1"
@@ -466,6 +535,22 @@ install_dependencies() {
         fi
     fi
 
+    # 尝试补充安装 ethtool（用于开启网卡 UDP GSO/GRO 硬件加速，缺失不阻塞安装）
+    if ! has_cmd ethtool; then
+        if has_cmd apt-get; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get install -y -qq ethtool >/dev/null 2>&1 || true
+        elif has_cmd dnf; then
+            dnf install -y -q ethtool >/dev/null 2>&1 || true
+        elif has_cmd yum; then
+            yum install -y -q ethtool >/dev/null 2>&1 || true
+        elif has_cmd pacman; then
+            pacman -Sy --noconfirm --needed ethtool >/dev/null 2>&1 || true
+        elif has_cmd apk; then
+            apk add --no-cache ethtool >/dev/null 2>&1 || true
+        fi
+    fi
+
     # 检查并准备 /dev/net/tun
     if [[ ! -c /dev/net/tun ]]; then
         warn "未检测到 /dev/net/tun，尝试加载 tun 内核模块..."
@@ -484,36 +569,501 @@ install_dependencies() {
 }
 
 # ------------------------------------------------------------------------------
-# Linux 内核网络优化 (UDP 8MB 缓冲 + BBR)
+# Linux 内核网络一键调优 (BBR + fq + TCP/UDP 大缓冲 + 转发与连接栈优化)
 # ------------------------------------------------------------------------------
+get_total_mem_mb() {
+    if [[ -r /proc/meminfo ]]; then
+        awk '/^MemTotal:/ { printf "%d", int($2 / 1024); exit }' /proc/meminfo 2>/dev/null || echo "0"
+    else
+        echo "0"
+    fi
+}
+
+read_sysctl_val() {
+    local key="$1"
+    local path="/proc/sys/${key//./\/}"
+    if [[ -r "$path" ]]; then
+        tr -s '[:space:]' ' ' <"$path" 2>/dev/null | sed 's/[[:space:]]*$//'
+    else
+        printf 'N/A'
+    fi
+}
+
+warn_sysctl_overrides() {
+    local f base conflicts=()
+    if [[ -d /etc/sysctl.d ]]; then
+        for f in /etc/sysctl.d/*.conf; do
+            [[ -f "$f" ]] || continue
+            base="$(basename "$f")"
+            if [[ "$base" > "$(basename "$SYSCTL_FILE")" ]]; then
+                if grep -Eq '^[[:space:]]*(net\.core\.(r|w)mem_max|net\.ipv4\.tcp_(r|w)mem|net\.ipv4\.tcp_congestion_control|net\.core\.default_qdisc)[[:space:]]*=' "$f" 2>/dev/null; then
+                    conflicts+=("$f")
+                fi
+            fi
+        done
+    fi
+    if [[ "${#conflicts[@]}" -gt 0 ]]; then
+        warn "检测到以下 sysctl 文件加载顺序晚于 ${SYSCTL_FILE}，可能会覆盖部分网络参数:"
+        for f in "${conflicts[@]}"; do
+            warn "  - ${f}"
+        done
+    fi
+}
+
+# 检测默认公网出口网卡（排除 lo 与虚拟隧道网卡，严格白名单校验）
+detect_wan_iface() {
+    local dev=""
+    if has_cmd ip; then
+        dev="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)"
+        if [[ -z "$dev" ]]; then
+            dev="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)"
+        fi
+    fi
+    if [[ -n "$dev" && "$dev" =~ ^[A-Za-z0-9._:-]+$ && "$dev" != "lo" && "$dev" != tsub* && "$dev" != tun* && -d "/sys/class/net/${dev}" ]]; then
+        printf '%s' "$dev"
+    fi
+}
+
+# 现役公网网卡即时调优（不触发网卡 link reset：仅应用 fq 队列与安全 UDP GSO/GRO offload）
+apply_nic_tuning() {
+    local quiet="${1:-0}"
+    local wan
+    wan="$(detect_wan_iface)"
+    if [[ -z "$wan" ]]; then
+        [[ "$quiet" -eq 0 ]] && warn "未能识别默认公网网卡，跳过现役网卡队列与 offload 调优。"
+        return 0
+    fi
+
+    # 1. 若系统已启用 BBR/fq，立即在现役网卡生效 fq 队列调度（无需重启）
+    if has_cmd tc && [[ "$(read_sysctl_val net.core.default_qdisc)" == "fq" ]]; then
+        if tc qdisc replace dev "$wan" root fq 2>/dev/null; then
+            [[ "$quiet" -eq 0 ]] && ok "现役网卡 ${wan} 队列调度已即时切换为 fq（无需重启）"
+        fi
+    fi
+
+    # 2. 容错开启网卡 GSO / GRO / TSO / UDP GSO & GRO 加速（不改动 ring size，避免网卡闪断）
+    if has_cmd ethtool; then
+        local enabled=() feat
+        for feat in gso gro tso tx-udp-segmentation rx-udp-gro-forwarding; do
+            if ethtool -K "$wan" "$feat" on >/dev/null 2>&1; then
+                enabled+=("$feat")
+            fi
+        done
+        if [[ "$quiet" -eq 0 ]]; then
+            if [[ "${#enabled[@]}" -gt 0 ]]; then
+                ok "网卡 ${wan} 硬件/协议栈卸载已启用: ${enabled[*]}"
+            else
+                info "网卡 ${wan} 当前环境不支持动态调整 offload（容器/虚拟网卡常见），已跳过。"
+            fi
+        fi
+    else
+        [[ "$quiet" -eq 0 ]] && info "未安装 ethtool，跳过网卡 UDP GSO/GRO 检查（可安装 ethtool 后执行 tsubasa tune nic）。"
+    fi
+}
+
+show_sysctl_status() {
+    section "Linux 内核网络调优与安全体检"
+    local mem_mb
+    mem_mb="$(get_total_mem_mb)"
+    printf "  系统总内存:     ${C_CYAN}%s MB${C_RESET}\n" "${mem_mb:-未知}"
+    if [[ -f "$SYSCTL_FILE" ]]; then
+        local profile_tag
+        profile_tag="$(sed -n 's/^# profile:[[:space:]]*//p' "$SYSCTL_FILE" | head -n 1)"
+        printf "  调优配置文件:   ${C_GREEN}%s${C_RESET} (%s)\n" "$SYSCTL_FILE" "${profile_tag:-已存在}"
+    else
+        printf "  调优配置文件:   ${C_YELLOW}未生成${C_RESET} (%s)\n" "$SYSCTL_FILE"
+    fi
+
+    local rmem wmem rmem_mb wmem_mb
+    rmem="$(read_sysctl_val net.core.rmem_max)"
+    wmem="$(read_sysctl_val net.core.wmem_max)"
+    if [[ "$rmem" =~ ^[0-9]+$ ]]; then
+        rmem_mb="$(( rmem / 1048576 ))MB"
+    else
+        rmem_mb="N/A"
+    fi
+    if [[ "$wmem" =~ ^[0-9]+$ ]]; then
+        wmem_mb="$(( wmem / 1048576 ))MB"
+    else
+        wmem_mb="N/A"
+    fi
+
+    printf "  拥塞控制/队列:  ${C_CYAN}%s${C_RESET} / ${C_CYAN}%s${C_RESET}\n" \
+        "$(read_sysctl_val net.ipv4.tcp_congestion_control)" \
+        "$(read_sysctl_val net.core.default_qdisc)"
+    printf "  最大套接字缓冲: rmem_max=${C_CYAN}%s${C_RESET} (%s) | wmem_max=${C_CYAN}%s${C_RESET} (%s)\n" \
+        "$rmem" "$rmem_mb" "$wmem" "$wmem_mb"
+    printf "  TCP 缓冲范围:   tcp_rmem=[%s] | tcp_wmem=[%s]\n" \
+        "$(read_sysctl_val net.ipv4.tcp_rmem)" \
+        "$(read_sysctl_val net.ipv4.tcp_wmem)"
+    printf "  UDP 最小缓冲:   udp_rmem_min=%s | udp_wmem_min=%s\n" \
+        "$(read_sysctl_val net.ipv4.udp_rmem_min)" \
+        "$(read_sysctl_val net.ipv4.udp_wmem_min)"
+    printf "  文件句柄/端口:  fs.file-max=%s | ip_local_port_range=[%s]\n" \
+        "$(read_sysctl_val fs.file-max)" \
+        "$(read_sysctl_val net.ipv4.ip_local_port_range)"
+    printf "  TCP 性能项:     slow_start_after_idle=%s | fastopen=%s | mtu_probing=%s | ecn=%s | sack=%s\n" \
+        "$(read_sysctl_val net.ipv4.tcp_slow_start_after_idle)" \
+        "$(read_sysctl_val net.ipv4.tcp_fastopen)" \
+        "$(read_sysctl_val net.ipv4.tcp_mtu_probing)" \
+        "$(read_sysctl_val net.ipv4.tcp_ecn)" \
+        "$(read_sysctl_val net.ipv4.tcp_sack)"
+    printf "  安全加固项:     syncookies=%s | rfc1337=%s | accept_redirects=%s | source_route=%s | route_localnet=%s\n" \
+        "$(read_sysctl_val net.ipv4.tcp_syncookies)" \
+        "$(read_sysctl_val net.ipv4.tcp_rfc1337)" \
+        "$(read_sysctl_val net.ipv4.conf.all.accept_redirects)" \
+        "$(read_sysctl_val net.ipv4.conf.all.accept_source_route)" \
+        "$(read_sysctl_val net.ipv4.conf.all.route_localnet)"
+    printf "  转发与路由项:   ipv4.ip_forward=%s | ipv6.forwarding=%s | ipv6.accept_ra=%s\n" \
+        "$(read_sysctl_val net.ipv4.ip_forward)" \
+        "$(read_sysctl_val net.ipv6.conf.all.forwarding)" \
+        "$(read_sysctl_val net.ipv6.conf.all.accept_ra)"
+    if [[ -r /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+        printf "  连接追踪表:     nf_conntrack=%s / %s | udp_timeout=%ss/%ss\n" \
+            "$(read_sysctl_val net.netfilter.nf_conntrack_count)" \
+            "$(read_sysctl_val net.netfilter.nf_conntrack_max)" \
+            "$(read_sysctl_val net.netfilter.nf_conntrack_udp_timeout)" \
+            "$(read_sysctl_val net.netfilter.nf_conntrack_udp_timeout_stream)"
+    fi
+
+    # 现役网卡实时状态体检（只读，不改动网卡状态）
+    local wan
+    wan="$(detect_wan_iface)"
+    if [[ -n "$wan" ]]; then
+        local qdisc_live="N/A" rx_drop="0"
+        if has_cmd tc; then
+            qdisc_live="$(tc qdisc show dev "$wan" 2>/dev/null | awk 'NR==1 {print $2}' || echo "N/A")"
+        fi
+        if [[ -r "/sys/class/net/${wan}/statistics/rx_dropped" ]]; then
+            rx_drop="$(cat "/sys/class/net/${wan}/statistics/rx_dropped" 2>/dev/null || echo "0")"
+        fi
+        printf "  现役出口网卡:   ${C_CYAN}%s${C_RESET} | 实际 qdisc=${C_CYAN}%s${C_RESET} | rx_dropped=%s\n" \
+            "$wan" "$qdisc_live" "$rx_drop"
+        if has_cmd ethtool; then
+            local kout gso_u gro_u
+            kout="$(ethtool -k "$wan" 2>/dev/null || true)"
+            gso_u="$(printf '%s\n' "$kout" | awk '/tx-udp-segmentation:/ {print $2; exit}')"
+            gro_u="$(printf '%s\n' "$kout" | awk '/rx-udp-gro-forwarding:/ {print $2; exit}')"
+            printf "  网卡 UDP 加速:  tx-udp-segmentation=%s | rx-udp-gro-forwarding=%s\n" \
+                "${gso_u:-N/A}" "${gro_u:-N/A}"
+            local gout rx_max rx_cur
+            gout="$(ethtool -g "$wan" 2>/dev/null || true)"
+            rx_max="$(printf '%s\n' "$gout" | awk '/Pre-set maximums:/{s=1;next} /Current hardware settings:/{s=0} s && /^RX:/{print $2; exit}')"
+            rx_cur="$(printf '%s\n' "$gout" | awk '/Current hardware settings:/{s=1;next} s && /^RX:/{print $2; exit}')"
+            if [[ -n "$rx_cur" && -n "$rx_max" ]]; then
+                printf "  网卡 RX Ring:   当前=%s / 最大=%s\n" "$rx_cur" "$rx_max"
+                if [[ "$rx_cur" =~ ^[0-9]+$ && "$rx_max" =~ ^[0-9]+$ && "$rx_drop" =~ ^[0-9]+$ ]] \
+                    && (( rx_drop > 100 && rx_cur < rx_max && rx_max >= 1024 )); then
+                    warn "网卡 ${wan} 存在较高 rx_dropped (${rx_drop})，如需可择机手动调大 Ring: ethtool -G ${wan} rx ${rx_max} tx ${rx_max}（可能短暂闪断 1 秒）"
+                fi
+            fi
+        fi
+    fi
+
+    # 安全告警：检查 route_localnet 与临时端口下限
+    if [[ "$(read_sysctl_val net.ipv4.conf.all.route_localnet)" == "1" ]]; then
+        warn "安全提示: 检测到 net.ipv4.conf.all.route_localnet = 1（若无严格防火墙限制，存在二层网络访问本机 127.0.0.1 服务的风险 / CVE-2020-8558）；tsubasa 不需要此项。"
+    fi
+    local port_lo
+    port_lo="$(read_sysctl_val net.ipv4.ip_local_port_range | awk '{print $1}')"
+    if [[ "$port_lo" =~ ^[0-9]+$ ]] && (( port_lo < 32768 )); then
+        warn "端口冲突提示: 当前 ip_local_port_range 起点为 ${port_lo} (<32768)，会与 tsubasa v313.33+ 的空闲逃逸端口段 (10000-32767) 重叠，建议保持 >=32768。"
+    fi
+    warn_sysctl_overrides
+}
+
 apply_sysctl_tuning() {
-    section "应用 Linux 内核网络性能优化"
-    local bbr_lines=""
+    local profile="${1:-auto}"
+    if [[ "$profile" == "skip" ]]; then
+        info "已按 --tune skip 跳过 Linux 内核网络调优。"
+        return 0
+    fi
+
+    section "应用 Linux 内核网络性能优化与安全加固"
+    local mem_mb
+    mem_mb="$(get_total_mem_mb)"
+
+    local buf_max=67108864
+    local buf_label="64MB"
+    local ct_max=262144
+    local profile_desc=""
+
+    # 按内存计算安全的 nf_conntrack 上限（每条约 320B 不可换出内核内存，防小鸡 OOM）
+    if [[ "$mem_mb" =~ ^[0-9]+$ ]] && (( mem_mb >= 2048 )); then
+        ct_max=524288
+    elif [[ "$mem_mb" =~ ^[0-9]+$ ]] && (( mem_mb > 0 && mem_mb < 1024 )); then
+        ct_max=131072
+    else
+        ct_max=262144
+    fi
+
+    case "$profile" in
+        high|64m|full)
+            profile="high"
+            buf_max=67108864
+            buf_label="64MB"
+            profile_desc="高性能满血档 (64MB TCP/UDP 缓冲 + 全套协议栈/转发/conntrack 优化 + 安全加固)"
+            ;;
+        lite|8m|basic)
+            profile="lite"
+            buf_max=8388608
+            buf_label="8MB"
+            ct_max=131072
+            profile_desc="轻量保守档 (8MB UDP 缓冲 + BBR + 基础转发 + 安全加固，适合极小内存)"
+            ;;
+        auto|"")
+            profile="auto"
+            if [[ "$mem_mb" =~ ^[0-9]+$ ]] && (( mem_mb > 0 && mem_mb < 768 )); then
+                buf_max=16777216
+                buf_label="16MB"
+            elif [[ "$mem_mb" =~ ^[0-9]+$ ]] && (( mem_mb >= 768 && mem_mb < 1536 )); then
+                buf_max=33554432
+                buf_label="32MB"
+            else
+                buf_max=67108864
+                buf_label="64MB"
+            fi
+            profile_desc="智能自适应档 (系统内存 ${mem_mb:-未知}MB -> ${buf_label} TCP/UDP 缓冲 + 全套协议栈/conntrack 优化 + 安全加固)"
+            ;;
+        *)
+            die "无效的网络调优档位: ${profile}（可选: auto | high | lite | skip）。"
+            ;;
+    esac
+    info "调优方案: ${profile_desc}"
+
+    # 1. BBR + fq 探测
+    local bbr_block=""
     modprobe tcp_bbr 2>/dev/null || true
     if [[ -r /proc/sys/net/ipv4/tcp_available_congestion_control ]] \
         && grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
-        bbr_lines=$'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr'
-        ok "检测到内核支持 BBR，将同步开启 fq + BBR 以加速 streams 出站连接"
+        bbr_block=$'\n# 拥塞控制与队列调度 (fq + BBR)\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr'
+        ok "检测到内核支持 BBR，将开启 fq + BBR 拥塞控制"
     else
-        warn "当前内核未启用 tcp_bbr，仅应用 UDP 缓冲区优化"
+        warn "当前内核未启用 tcp_bbr，将跳过 BBR 配置并应用其余网络调优项"
     fi
 
-    cat >"$SYSCTL_FILE" <<EOF
-# 由 tsubasa_wiki 一键脚本生成 — tsubasa 内核网络优化
-# 官方强烈建议将 Linux UDP 套接字接收缓冲提升至 8MB，避免默认 208KB 在高带宽下丢包
+    # 2. nf_conntrack 连接追踪表调优（仅内核已加载 conntrack 时写入，防大并发/扫描表满丢包）
+    local conntrack_block=""
+    if [[ -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+        conntrack_block=$'\n# 连接追踪表扩容与短超时回收（保障 nftables 防洪泛 / Open-NAT / flowtable 稳定不表满）'
+        conntrack_block+=$'\n'"net.netfilter.nf_conntrack_max = ${ct_max}"
+        conntrack_block+=$'\nnet.netfilter.nf_conntrack_udp_timeout = 30'
+        conntrack_block+=$'\nnet.netfilter.nf_conntrack_udp_timeout_stream = 120'
+        conntrack_block+=$'\nnet.netfilter.nf_conntrack_tcp_timeout_time_wait = 30'
+        conntrack_block+=$'\nnet.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30'
+        conntrack_block+=$'\nnet.netfilter.nf_conntrack_tcp_timeout_close_wait = 30'
+    fi
+
+    # 3. IPv6 转发与防 RA 断网保护 + 安全加固（仅在内核开启 IPv6 时写入）
+    local ipv6_block=""
+    if [[ -e /proc/sys/net/ipv6/conf/all/forwarding ]]; then
+        local v6_ra_iface=""
+        if has_cmd ip; then
+            v6_ra_iface="$(ip -6 route show default 2>/dev/null | awk '/proto ra/ {for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)"
+        fi
+        ipv6_block=$'\n# IPv6 安全加固与转发优化（配合 accept_ra = 2，避免 SLAAC/RA 获取 IPv6 网关的 VPS 开启转发后丢失默认路由）'
+        ipv6_block+=$'\nnet.ipv6.conf.all.accept_redirects = 0'
+        ipv6_block+=$'\nnet.ipv6.conf.default.accept_redirects = 0'
+        ipv6_block+=$'\nnet.ipv6.conf.all.accept_source_route = 0'
+        ipv6_block+=$'\nnet.ipv6.conf.default.accept_source_route = 0'
+        ipv6_block+=$'\nnet.ipv6.conf.all.accept_ra = 2'
+        ipv6_block+=$'\nnet.ipv6.conf.default.accept_ra = 2'
+        if [[ -n "$v6_ra_iface" && "$v6_ra_iface" =~ ^[A-Za-z0-9._:-]+$ && -e "/proc/sys/net/ipv6/conf/${v6_ra_iface}/accept_ra" ]]; then
+            ipv6_block+=$'\n'"net.ipv6.conf.${v6_ra_iface}.accept_ra = 2"
+        fi
+        ipv6_block+=$'\nnet.ipv6.conf.all.forwarding = 1\nnet.ipv6.conf.default.forwarding = 1'
+    fi
+
+    mkdir -p "$(dirname "$SYSCTL_FILE")"
+
+    if [[ "$profile" == "lite" ]]; then
+        cat >"$SYSCTL_FILE" <<EOF
+# 由 tsubasa_wiki 一键脚本生成 — Linux 内核网络优化与安全加固
+# profile: lite (8MB)
 net.core.rmem_max = 8388608
 net.core.wmem_max = 8388608
 net.core.rmem_default = 1048576
 net.core.wmem_default = 1048576
 net.core.netdev_max_backlog = 16384
-${bbr_lines}
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.ip_local_port_range = 32768 65535
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_rfc1337 = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.ip_forward = 1
+net.ipv4.conf.all.forwarding = 1
+net.ipv4.conf.default.forwarding = 1${bbr_block}${conntrack_block}${ipv6_block}
 EOF
-
-    if sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
-        ok "内核网络参数已生效 (${SYSCTL_FILE})"
     else
-        warn "部分内核参数在当前容器环境下可能为只读，已跳过只读项并继续。"
+        cat >"$SYSCTL_FILE" <<EOF
+# 由 tsubasa_wiki 一键脚本生成 — Linux 内核网络全面调优与安全加固
+# profile: ${profile} (${buf_label})
+
+# 系统全局文件句柄上限与出站临时端口段（起点保持 32768，严格避开 tsubasa 10000-32767 空闲逃逸端口池）
+fs.file-max = 6815744
+net.ipv4.ip_local_port_range = 32768 65535
+
+# TCP 协议栈性能调优（空闲不重置慢启动 / TFO / MTU 探测 / SACK / 窗口缩放 / ECN=2 / 不缓存过期指标）
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_adv_win_scale = 1
+net.ipv4.tcp_moderate_rcvbuf = 1
+net.ipv4.tcp_ecn = 2
+
+# 网关安全加固（防 SYN 洪泛 / TIME-WAIT 暗杀 / ICMP 重定向劫持 / 源路由欺骗；不开启高危 route_localnet）
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_rfc1337 = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+
+# TCP / UDP 套接字缓冲区、软中断预算与监听队列优化（${buf_label} 上限）
+net.core.rmem_max = ${buf_max}
+net.core.wmem_max = ${buf_max}
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.core.netdev_max_backlog = 16384
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 8000
+net.core.somaxconn = 32768
+net.ipv4.tcp_max_syn_backlog = 16384
+net.ipv4.tcp_rmem = 8192 174760 ${buf_max}
+net.ipv4.tcp_wmem = 8192 174760 ${buf_max}
+net.ipv4.udp_rmem_min = 8192
+net.ipv4.udp_wmem_min = 8192
+
+# IPv4 转发（适用于 TUN 网关与中转）
+net.ipv4.ip_forward = 1
+net.ipv4.conf.all.forwarding = 1
+net.ipv4.conf.default.forwarding = 1${bbr_block}${conntrack_block}${ipv6_block}
+EOF
     fi
+    chmod 644 "$SYSCTL_FILE"
+
+    if sysctl --system >/dev/null 2>&1; then
+        ok "内核网络调优参数已通过 sysctl --system 生效 (${SYSCTL_FILE})"
+    elif sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
+        ok "内核网络调优参数已生效 (${SYSCTL_FILE})"
+    else
+        warn "部分内核参数在当前容器环境下可能为只读，已跳过只读项并应用其余可写参数。"
+    fi
+
+    # 即时生效现役网卡 fq 队列与 UDP GSO/GRO 卸载
+    apply_nic_tuning 0
+
+    # 若 tsubasa-tun 服务已安装，同步写入调度优先级与重启自愈 drop-in
+    if [[ -f "$SERVICE_FILE" ]]; then
+        apply_perf_dropin on
+    fi
+
+    # 打印关键生效值以便直观确认
+    local cur_rmem cur_cc cur_qdisc cur_fwd cur_ssai
+    cur_rmem="$(read_sysctl_val net.core.rmem_max)"
+    cur_cc="$(read_sysctl_val net.ipv4.tcp_congestion_control)"
+    cur_qdisc="$(read_sysctl_val net.core.default_qdisc)"
+    cur_fwd="$(read_sysctl_val net.ipv4.ip_forward)"
+    cur_ssai="$(read_sysctl_val net.ipv4.tcp_slow_start_after_idle)"
+    info "已生效摘要: rmem_max=${cur_rmem} | qdisc=${cur_qdisc} | cc=${cur_cc} | slow_start_after_idle=${cur_ssai} | ip_forward=${cur_fwd}"
+    warn_sysctl_overrides
+}
+
+reset_sysctl_tuning() {
+    section "恢复系统默认内核网络参数"
+    if [[ -f "$SYSCTL_FILE" ]]; then
+        rm -f "$SYSCTL_FILE"
+        sysctl --system >/dev/null 2>&1 || true
+        ok "已移除 ${SYSCTL_FILE} 并重新加载系统默认 sysctl 配置（部分动态项需重启后完全还原）。"
+    else
+        info "未找到 ${SYSCTL_FILE}，当前无需清理。"
+    fi
+    if [[ -f "$PERF_DROPIN_FILE" ]]; then
+        apply_perf_dropin off
+        ok "已移除进程调度优化 drop-in (${PERF_DROPIN_FILE})"
+    fi
+}
+
+# 独立网络内核一键调优入口（tsubasa tune，无需安装 tsubasa 也可单独运行）
+do_tune() {
+    require_root
+    if [[ "$(uname -s)" != "Linux" ]]; then
+        die "当前系统为 $(uname -s)，Linux 内核网络调优仅支持 Linux。"
+    fi
+
+    local sub="${1:-${OPT_TUNE}}"
+    if [[ -z "$sub" ]]; then
+        if is_interactive; then
+            show_sysctl_status
+            local mem_mb rec_buf="64MB"
+            mem_mb="$(get_total_mem_mb)"
+            if [[ "$mem_mb" =~ ^[0-9]+$ ]] && (( mem_mb > 0 && mem_mb < 768 )); then
+                rec_buf="16MB"
+            elif [[ "$mem_mb" =~ ^[0-9]+$ ]] && (( mem_mb >= 768 && mem_mb < 1536 )); then
+                rec_buf="32MB"
+            fi
+
+            section "Linux 网络内核一键调优（性能 + 安全加固）"
+            {
+                printf "  ${C_GREEN}1)${C_RESET} ${C_BOLD}智能自适应一键调优${C_RESET} [auto]   — 推荐：按本机内存(%sMB -> %s缓冲) + BBR/fq + 网卡GSO/GRO + conntrack + 安全加固\n" "${mem_mb:-未知}" "$rec_buf"
+                printf "  ${C_CYAN}2)${C_RESET} ${C_BOLD}满血 64MB 高性能调优${C_RESET} [high]   — 强制 64MB TCP/UDP 缓冲 + 全套协议栈/网卡卸载/conntrack 优化 + 安全加固\n"
+                printf "  ${C_CYAN}3)${C_RESET} ${C_BOLD}轻量 8MB 保守调优${C_RESET}    [lite]   — 8MB UDP 缓冲 + BBR/fq + 基础转发 + 安全加固（极低内存小鸡/容器）\n"
+                printf "  ${C_CYAN}4)${C_RESET} ${C_BOLD}仅刷新现役网卡加速${C_RESET}   [nic]    — 即时应用 fq 队列与 UDP GSO/GRO 卸载（不改 sysctl 文件）\n"
+                printf "  ${C_CYAN}5)${C_RESET} ${C_BOLD}仅查看当前体检报告${C_RESET}   [status] — 查看内核参数、网卡加速、丢包统计与安全提示\n"
+                printf "  ${C_YELLOW}6)${C_RESET} ${C_BOLD}恢复系统默认配置${C_RESET}     [reset]  — 移除 %s 与调度 drop-in\n" "$SYSCTL_FILE"
+                printf "  ${C_DIM}0)${C_RESET} 取消返回\n\n"
+            } >/dev/tty
+
+            local sel
+            while true; do
+                sel="$(prompt_input "请选择调优选项 (1=智能自适应 / 2=满血64MB / 3=轻量8MB / 4=网卡加速 / 5=查看状态 / 6=恢复默认 / 0=取消)" "1")"
+                case "$sel" in
+                    1|auto)          sub="auto"; break ;;
+                    2|high|64m|full) sub="high"; break ;;
+                    3|lite|8m|basic) sub="lite"; break ;;
+                    4|nic)           sub="nic"; break ;;
+                    5|status)        sub="status"; break ;;
+                    6|reset)         sub="reset"; break ;;
+                    0|"")            info "已取消网络调优。"; return 0 ;;
+                    *)               warn "无效选项: ${sel}，请输入 1-6 或 0。" ;;
+                esac
+            done
+        else
+            sub="auto"
+        fi
+    fi
+
+    case "$sub" in
+        auto|high|64m|full|lite|8m|basic)
+            apply_sysctl_tuning "$sub"
+            ;;
+        nic)
+            apply_nic_tuning 1
+            ;;
+        status)
+            show_sysctl_status
+            ;;
+        reset)
+            if prompt_confirm "确定要移除 ${SYSCTL_FILE} 并恢复系统默认 sysctl 配置吗？" "N"; then
+                reset_sysctl_tuning
+            else
+                info "已取消。"
+            fi
+            ;;
+        *)
+            die "无效的 tune 子命令: ${sub}（可选: auto | high | lite | nic | status | reset）。"
+            ;;
+    esac
 }
 
 # ------------------------------------------------------------------------------
@@ -567,7 +1117,7 @@ TimeoutStopSec=20s
 LimitNOFILE=1048576
 
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_CHOWN
 DeviceAllow=/dev/net/tun rw
 NoNewPrivileges=yes
 ProtectHome=yes
@@ -610,11 +1160,15 @@ download_and_install_release() {
         expected_sum="$(awk -v f="$archive" '{name=$2; sub(/^\*/, "", name); if (name==f) {print $1; exit}}' "${tmpdir}/${sums_file}")"
         if [[ -n "$expected_sum" ]]; then
             verify_sha256 "${tmpdir}/${archive}" "$expected_sum" || die "安装包完整性校验未通过，已中止安装。"
+        elif [[ "$SKIP_VERIFY" -eq 1 ]]; then
+            warn "在 ${sums_file} 中未找到 ${archive} 的校验记录，已按 --skip-verify 跳过。"
         else
-            warn "在 ${sums_file} 中未找到 ${archive} 的校验记录，继续解压。"
+            die "在 ${sums_file} 中未找到 ${archive} 的校验记录！为防篡改已中止安装（如确需跳过请传 --skip-verify）。"
         fi
+    elif [[ "$SKIP_VERIFY" -eq 1 ]]; then
+        warn "未能下载 ${sums_file}，已按 --skip-verify 跳过校验。"
     else
-        warn "未能下载 ${sums_file}，跳过校验。"
+        die "未能下载 ${sums_file}！为防镜像篡改或降级攻击已中止安装（请检查网络或更换可信镜像）。"
     fi
 
     tar -xzf "${tmpdir}/${archive}" -C "$tmpdir" || die "解压 ${archive} 失败。"
@@ -707,7 +1261,7 @@ do_install() {
 
     # 1. 依赖与内核调优
     install_dependencies
-    apply_sysctl_tuning
+    apply_sysctl_tuning "${OPT_TUNE:-auto}"
 
     # 2. 选择最佳预设模式（默认检测 443 端口是否空闲）
     section "配置服务端参数（已默认启用最佳性能选项）"
@@ -756,35 +1310,42 @@ do_install() {
     listen_port="${listen_port#:}"
     validate_port_spec "$listen_port" || die "无效的端口或端口段: ${listen_port}（单端口 1-65535，或端口段如 15300-15307 且不超过 64 个端口）。"
 
-    # 4. QUIC 伪装回落站点（仅 quic 模式）
+    # 4. QUIC 伪装回落站点（仅 quic 模式；v313.33+ 留空可启用动态多路径 16 站点自动轮换与 1 秒阻断逃逸）
     local look_site="${OPT_SNI}"
     if [[ "$preset" == "quic" ]]; then
         if [[ -z "$look_site" ]]; then
             if is_interactive; then
                 {
-                    printf "\n${C_BOLD}请选择 QUIC/TLS 伪装与主动探测回落目标站点${C_RESET}（均为官方实测支持 HTTP/3 + 0-RTT 的站点，需客户端直连可达）:\n"
-                    printf "  ${C_GREEN}1)${C_RESET} www.fastly.com:443        (推荐，全球 CDN 节点多、低延迟)\n"
-                    printf "  ${C_CYAN}2)${C_RESET} developer.mozilla.org:443\n"
-                    printf "  ${C_CYAN}3)${C_RESET} www.shopify.com:443\n"
-                    printf "  ${C_CYAN}4)${C_RESET} caddyserver.com:443\n"
+                    printf "\n${C_BOLD}请选择 QUIC/TLS 伪装与主动探测回落策略${C_RESET}（v313.33+ 留空可自动适配客户端多路径动态 SNI）:\n"
+                    printf "  ${C_GREEN}1)${C_RESET} ${C_BOLD}动态多站点自动适配${C_RESET} (推荐，留空 look-site：自动跟随客户端 16 个 HTTP/3 站点与 1 秒阻断逃逸)\n"
+                    printf "  ${C_CYAN}2)${C_RESET} www.fastly.com:443        (固定回落站点，全球 CDN 低延迟)\n"
+                    printf "  ${C_CYAN}3)${C_RESET} developer.mozilla.org:443\n"
+                    printf "  ${C_CYAN}4)${C_RESET} www.shopify.com:443\n"
+                    printf "  ${C_CYAN}5)${C_RESET} caddyserver.com:443\n"
                     printf "  或直接输入自定义域名（如 example.com 或 example.com:443）\n\n"
                 } >/dev/tty
                 local sni_in
-                sni_in="$(prompt_input "请选择站点编号 (1=fastly / 2=mozilla / 3=shopify / 4=caddy) 或输入域名" "1")"
+                sni_in="$(prompt_input "请选择策略编号 (1=动态自动适配 / 2=fastly / 3=mozilla / 4=shopify / 5=caddy) 或输入域名" "1")"
                 case "$sni_in" in
-                    1|"") look_site="www.fastly.com:443" ;;
-                    2)    look_site="developer.mozilla.org:443" ;;
-                    3)    look_site="www.shopify.com:443" ;;
-                    4)    look_site="caddyserver.com:443" ;;
-                    *)    look_site="$sni_in" ;;
+                    1|""|auto|none) look_site="" ;;
+                    2)              look_site="www.fastly.com:443" ;;
+                    3)              look_site="developer.mozilla.org:443" ;;
+                    4)              look_site="www.shopify.com:443" ;;
+                    5)              look_site="caddyserver.com:443" ;;
+                    *)              look_site="$sni_in" ;;
                 esac
             else
-                look_site="www.fastly.com:443"
+                look_site=""
             fi
+        elif [[ "$look_site" == "auto" || "$look_site" == "none" ]]; then
+            look_site=""
         fi
-        # 若未包含端口，自动补全 :443
-        if [[ "$look_site" != *:* ]]; then
-            look_site="${look_site}:443"
+        # 若指定了固定回落站点，校验格式并补全 :443
+        if [[ -n "$look_site" ]]; then
+            if [[ "$look_site" != *:* ]]; then
+                look_site="${look_site}:443"
+            fi
+            validate_host_spec "$look_site" || die "无效的回落站点格式: ${look_site}"
         fi
     fi
 
@@ -872,16 +1433,22 @@ do_install() {
     fi
     [[ ${#password} -ge 8 ]] || warn "密码长度较短，建议使用至少 16 位随机密码以抵抗离线猜测。"
 
-    # 7. 可选端口带宽上限 (max-rate)
+    # 7. 可选端口带宽上限 (max-rate) 与连接窗口 (conn-window)
     local max_rate="${OPT_MAX_RATE}"
     if [[ -z "$max_rate" ]] && is_interactive; then
-        max_rate="$(prompt_input "VPS 端口带宽上限（可选，如 200M / 500M / 1G，避免超限丢包；直接回车不限速）" "")"
+        max_rate="$(prompt_input "VPS 端口带宽上限（强烈建议限速 VPS 填标称带宽的 90%，如 180M / 450M，避免撞限速墙丢包；直接回车不限速）" "")"
     fi
+    validate_rate_spec "$max_rate" || die "无效的 --max-rate 格式: ${max_rate}（示例: 180M / 500M / 1G）。"
+    local conn_window="${OPT_CONN_WINDOW}"
+    validate_size_spec "$conn_window" || die "无效的 --conn-window 格式: ${conn_window}（示例: 64M / 128M）。"
 
     # 8. 检测对外连接地址（用于生成 yamabiko 订阅链接）
     local pub_ip="${OPT_HOST}"
     if [[ -z "$pub_ip" ]]; then
         pub_ip="$(prompt_input "客户端连接本机的公网 IP 或域名（用于生成订阅链接）" "${default_pub_host}")"
+    fi
+    if [[ -n "$pub_ip" ]]; then
+        validate_host_spec "$pub_ip" || die "无效的公网 IP 或域名格式: ${pub_ip}"
     fi
 
     # 9. 下载并安装官方最新版内核
@@ -919,15 +1486,26 @@ firewall  = true
 control   = "unix:${CONTROL_SOCK}"
 EOF
         if [[ "$preset" == "quic" ]]; then
-            cat <<EOF
+            if [[ -n "$look_site" ]]; then
+                cat <<EOF
 
 # QUIC / Chrome HTTP/3 伪装（主动探测者将透明回落至下方真实站点）
 look      = "quic"
 look-site = "${look_site}"
 EOF
+            else
+                cat <<EOF
+
+# QUIC / Chrome HTTP/3 伪装（v313.33+ 动态模式：自动跟随客户端多路径 SNI，留空 look-site）
+look      = "quic"
+EOF
+            fi
         fi
         if [[ -n "$max_rate" ]]; then
-            printf '\n# VPS 端口带宽保护上限\nmax-rate  = "%s"\n' "$max_rate"
+            printf '\n# VPS 端口带宽保护上限（防撞母鸡硬限速 policer 丢包）\nmax-rate  = "%s"\n' "$max_rate"
+        fi
+        if [[ -n "$conn_window" ]]; then
+            printf '\n# 单客户端 streams 总流控窗口上限（高 BDP 大内存线路专用）\nconn-window = "%s"\n' "$conn_window"
         fi
         if [[ "$OPT_C2C" -eq 1 ]]; then
             printf '\n# 允许客户端之间通过隧道内网互访\nclient-to-client = true\n'
@@ -936,9 +1514,12 @@ EOF
             printf '\n# 多用户独立密码与 IP 隔离文件\npeers     = "%s"\n' "$PEERS_FILE"
         fi
     } >"$CONFIG_FILE"
-    chmod 644 "$CONFIG_FILE"
+    chmod 640 "$CONFIG_FILE"
 
+    # 先安装本地管理快捷命令，确保 perf.conf 中的 ExecStartPre 可在首次启动即生效
+    install_shortcut_script
     apply_ip_family_dropin "$ip_mode"
+    apply_perf_dropin on
     save_meta "$pub_ip" "$preset" "$GH_PROXY" "$ip_mode"
 
     # 启动前使用官方内置 -check 严格自检配置
@@ -962,10 +1543,7 @@ EOF
         exit 1
     fi
 
-    # 12. 安装本地管理快捷命令 `tsubasa`
-    install_shortcut_script
-
-    # 13. 打印连接信息、订阅链接与防坑提示
+    # 12. 打印连接信息、订阅链接与防坑提示
     show_links "$pub_ip"
     print_post_install_tips "$listen_port" "$preset"
 }
@@ -977,15 +1555,16 @@ print_post_install_tips() {
 
 ${C_BOLD}${C_YELLOW}================ 重要提示 ================${C_RESET}
 1. ${C_BOLD}云厂商安全组 / 外部防火墙:${C_RESET}
-   tsubasa 已自动接管本机防火墙放行，但您仍需在云厂商控制台放行:
-   - ${C_GREEN}UDP ${port_spec}${C_RESET} 与 ${C_GREEN}TCP ${port_spec}${C_RESET} (已开启 transport=auto，同时支持 UDP 与 Fake-TCP)
+   - ${C_BOLD}最小暴露面（推荐默认）:${C_RESET} 在云厂商控制台放行 ${C_GREEN}UDP ${port_spec}${C_RESET} 与 ${C_GREEN}TCP ${port_spec}${C_RESET} (transport=auto 同时支持 UDP 与 Fake-TCP)。
+   - ${C_BOLD}进阶抗阻断（可选）:${C_RESET} 如确认本机 ${C_CYAN}10000-32767${C_RESET} 端口段无其他需隐藏的公网 UDP 服务，可额外放行 ${C_CYAN}UDP 10000-32767${C_RESET} 以激活 v313.33+ 空闲端口 1 秒逃逸与多端口自动扩容。
 2. ${C_BOLD}推荐客户端:${C_RESET}
-   强烈推荐使用官方客户端 ${C_CYAN}yamabiko${C_RESET} (https://github.com/AFK-in-RL/yamabiko)
-   只有 yamabiko + 服务端 streams=true 才能开启高速 TCP 流模式（高丢包线路提速数倍）！
+   强烈推荐使用最新版官方客户端 ${C_CYAN}yamabiko (v313.43+)${C_RESET} (https://github.com/AFK-in-RL/yamabiko)
+   双端升至 v313.43+ 可同时开启高速 TCP 流模式 + 0-RTT DNS 投机建连（首屏省 1 个 RTT）！
 3. ${C_BOLD}日常运维快捷命令:${C_RESET}
    - 打开管理菜单: ${C_GREEN}tsubasa${C_RESET}
    - 切换部署模式: ${C_GREEN}tsubasa mode${C_RESET}     (QUIC 伪装 ↔ 多端口跳跃，免重装)
    - 切换 IP 协议: ${C_GREEN}tsubasa ip${C_RESET}       (仅 IPv4 / 双栈 / IPv6 优先，免重装)
+   - 网络一键调优: ${C_GREEN}tsubasa tune${C_RESET}     (BBR / 64MB 缓冲 / TCP / 转发优化)
    - 一键升级内核: ${C_GREEN}tsubasa upgrade${C_RESET}  (自动校验 + 无感热重载)
    - 查看订阅链接: ${C_GREEN}tsubasa link${C_RESET}
    - 查看运行状态: ${C_GREEN}tsubasa status${C_RESET}
@@ -1183,11 +1762,11 @@ tun-addr  = "${client_tun}"
 transport = "faketcp-auto"
 paths     = 4
 EOF
-    if [[ "$look_val" == "quic" && -n "$sni_host" ]]; then
-        cat <<EOF
-look      = "quic"
-look-name = "${sni_host}"
-EOF
+    if [[ "$look_val" == "quic" ]]; then
+        printf 'look      = "quic"\n'
+        if [[ -n "$sni_host" ]]; then
+            printf 'look-name = "%s"\n' "$sni_host"
+        fi
     else
         cat <<'EOF'
 
@@ -1316,7 +1895,7 @@ switch_ip_mode() {
         /^[[:space:]]*tun-addr[[:space:]]*=/ { print "tun-addr  = \"" t "\""; next }
         { print }
     ' "$CONFIG_FILE" >"$tmp_cfg"
-    chmod 644 "$tmp_cfg"
+    chmod 640 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG_FILE"
 
     # 若切回纯 IPv4 且存在 peers.toml 中的 fd09:: 地址，自动清理以免冲突
@@ -1427,34 +2006,41 @@ switch_preset_mode() {
     listen_port="${listen_port#:}"
     validate_port_spec "$listen_port" || die "无效的端口或端口段: ${listen_port}（单端口 1-65535，或端口段如 15300-15307 且不超过 64 个端口）。"
 
-    # 若目标为 quic，确定回落站点
+    # 若目标为 quic，确定回落策略（留空为 v313.33+ 动态多站点自动适配）
     local look_site="${OPT_SNI}"
     if [[ "$new_preset" == "quic" ]]; then
         if [[ -z "$look_site" ]]; then
             if is_interactive; then
                 {
-                    printf "\n${C_BOLD}请选择 QUIC/TLS 伪装回落目标站点${C_RESET}（均支持 HTTP/3 + 0-RTT）:\n"
-                    printf "  ${C_GREEN}1)${C_RESET} www.fastly.com:443        (推荐，全球 CDN 节点多、低延迟)\n"
-                    printf "  ${C_CYAN}2)${C_RESET} developer.mozilla.org:443\n"
-                    printf "  ${C_CYAN}3)${C_RESET} www.shopify.com:443\n"
-                    printf "  ${C_CYAN}4)${C_RESET} caddyserver.com:443\n"
+                    printf "\n${C_BOLD}请选择 QUIC/TLS 伪装回落策略${C_RESET}（v313.33+ 留空可自动适配多路径动态 SNI）:\n"
+                    printf "  ${C_GREEN}1)${C_RESET} ${C_BOLD}动态多站点自动适配${C_RESET} (推荐，留空 look-site：自动跟随客户端 16 个 HTTP/3 站点与 1 秒阻断逃逸)\n"
+                    printf "  ${C_CYAN}2)${C_RESET} www.fastly.com:443        (固定回落站点，全球 CDN 低延迟)\n"
+                    printf "  ${C_CYAN}3)${C_RESET} developer.mozilla.org:443\n"
+                    printf "  ${C_CYAN}4)${C_RESET} www.shopify.com:443\n"
+                    printf "  ${C_CYAN}5)${C_RESET} caddyserver.com:443\n"
                     printf "  或直接输入自定义域名（如 example.com 或 example.com:443）\n\n"
                 } >/dev/tty
                 local sni_in
-                sni_in="$(prompt_input "请选择站点编号 (1=fastly / 2=mozilla / 3=shopify / 4=caddy) 或输入域名" "1")"
+                sni_in="$(prompt_input "请选择策略编号 (1=动态自动适配 / 2=fastly / 3=mozilla / 4=shopify / 5=caddy) 或输入域名" "1")"
                 case "$sni_in" in
-                    1|"") look_site="www.fastly.com:443" ;;
-                    2)    look_site="developer.mozilla.org:443" ;;
-                    3)    look_site="www.shopify.com:443" ;;
-                    4)    look_site="caddyserver.com:443" ;;
-                    *)    look_site="$sni_in" ;;
+                    1|""|auto|none) look_site="" ;;
+                    2)              look_site="www.fastly.com:443" ;;
+                    3)              look_site="developer.mozilla.org:443" ;;
+                    4)              look_site="www.shopify.com:443" ;;
+                    5)              look_site="caddyserver.com:443" ;;
+                    *)              look_site="$sni_in" ;;
                 esac
             else
-                look_site="${cur_sni:-www.fastly.com:443}"
+                look_site="${cur_sni:-}"
             fi
+        elif [[ "$look_site" == "auto" || "$look_site" == "none" ]]; then
+            look_site=""
         fi
-        if [[ "$look_site" != *:* ]]; then
-            look_site="${look_site}:443"
+        if [[ -n "$look_site" ]]; then
+            if [[ "$look_site" != *:* ]]; then
+                look_site="${look_site}:443"
+            fi
+            validate_host_spec "$look_site" || die "无效的回落站点格式: ${look_site}"
         fi
     fi
 
@@ -1480,14 +2066,22 @@ switch_preset_mode() {
     ' >"$tmp_cfg"
 
     if [[ "$new_preset" == "quic" ]]; then
-        cat >>"$tmp_cfg" <<EOF
+        if [[ -n "$look_site" ]]; then
+            cat >>"$tmp_cfg" <<EOF
 
 # QUIC / Chrome HTTP/3 伪装（主动探测者将透明回落至下方真实站点）
 look      = "quic"
 look-site = "${look_site}"
 EOF
+        else
+            cat >>"$tmp_cfg" <<EOF
+
+# QUIC / Chrome HTTP/3 伪装（v313.33+ 动态模式：自动跟随客户端多路径 SNI，留空 look-site）
+look      = "quic"
+EOF
+        fi
     fi
-    chmod 644 "$tmp_cfg"
+    chmod 640 "$tmp_cfg"
 
     info "正在使用 tsubasa-tun -check 验证新配置..."
     check_current_config "$tmp_cfg" || die "新配置自检失败，已保持原配置不变。"
@@ -1500,7 +2094,7 @@ EOF
     sleep 1.5
     if systemctl is-active --quiet "$SERVICE_NAME"; then
         if [[ "$new_preset" == "quic" ]]; then
-            ok "部署模式已切换为: QUIC 伪装 (listen=${new_listen}, look-site=${look_site})"
+            ok "部署模式已切换为: QUIC 伪装 (listen=${new_listen}, look-site=${look_site:-动态自动适配})"
         else
             ok "部署模式已切换为: 多端口跳跃 (listen=${new_listen})"
         fi
@@ -1550,10 +2144,18 @@ show_status() {
     printf "  IP 协议:    ${C_CYAN}%s${C_RESET}\n" "$ip_mode_desc"
 
     if [[ -r /proc/sys/net/core/rmem_max ]]; then
-        local rmem cc
-        rmem="$(cat /proc/sys/net/core/rmem_max)"
-        cc="$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "unknown")"
-        printf "  UDP 缓冲:   rmem_max = %s 字节 | TCP 拥塞控制 = %s\n" "$rmem" "$cc"
+        local rmem rmem_mb cc qdisc fwd
+        rmem="$(read_sysctl_val net.core.rmem_max)"
+        if [[ "$rmem" =~ ^[0-9]+$ ]]; then
+            rmem_mb="$(( rmem / 1048576 ))MB"
+        else
+            rmem_mb="N/A"
+        fi
+        cc="$(read_sysctl_val net.ipv4.tcp_congestion_control)"
+        qdisc="$(read_sysctl_val net.core.default_qdisc)"
+        fwd="$(read_sysctl_val net.ipv4.ip_forward)"
+        printf "  内核调优:   rmem_max=%s (%s) | qdisc=%s | cc=%s | ip_forward=%s\n" \
+            "$rmem" "$rmem_mb" "$qdisc" "$cc" "$fwd"
     fi
 
     if [[ -f "$CONFIG_FILE" ]]; then
@@ -1721,15 +2323,16 @@ show_menu() {
         printf "  ${C_CYAN}5.${C_RESET} 导出 yamabiko 订阅链接 (tsubasa://) 与配置\n"
         printf "  ${C_CYAN}6.${C_RESET} 切换 IP 协议模式 (仅 IPv4 / 双栈 / IPv6 优先)\n"
         printf "  ${C_CYAN}7.${C_RESET} 切换部署预设模式 (QUIC 伪装 / 多端口跳跃)\n"
-        printf "  ${C_CYAN}8.${C_RESET} 管理多用户隔离 (peers.toml 热重载)\n"
-        printf "  ${C_CYAN}9.${C_RESET} 重启 / 热重载 / 停止服务\n"
-        printf "  ${C_CYAN}10.${C_RESET} 查看实时运行日志 (Ctrl+C 退出)\n"
-        printf "  ${C_CYAN}11.${C_RESET} 更新本管理脚本\n"
+        printf "  ${C_GREEN}8.${C_RESET} Linux 网络内核一键调优 (BBR / 64MB缓冲 / TCP / 转发)\n"
+        printf "  ${C_CYAN}9.${C_RESET} 管理多用户隔离 (peers.toml 热重载)\n"
+        printf "  ${C_CYAN}10.${C_RESET} 重启 / 热重载 / 停止服务\n"
+        printf "  ${C_CYAN}11.${C_RESET} 查看实时运行日志 (Ctrl+C 退出)\n"
+        printf "  ${C_CYAN}12.${C_RESET} 更新本管理脚本\n"
         printf "  ${C_DIM}0.${C_RESET} 退出\n"
         printf "${C_BOLD}${C_BLUE}====================================================${C_RESET}\n"
 
         local sel
-        sel="$(prompt_input "请选择操作编号 [0-11]" "0")"
+        sel="$(prompt_input "请选择操作编号 [0-12]" "0")"
         case "$sel" in
             1) do_install ;;
             2) do_upgrade ;;
@@ -1738,8 +2341,9 @@ show_menu() {
             5) show_links ;;
             6) switch_ip_mode ;;
             7) switch_preset_mode ;;
-            8) manage_peers ;;
-            9)
+            8) do_tune ;;
+            9) manage_peers ;;
+            10)
                 printf "\n  1) 无感热重载 (reload)\n  2) 重启服务 (restart)\n  3) 停止服务 (stop)\n  0) 返回\n\n"
                 local act
                 act="$(prompt_input "请选择操作 (1=热重载 / 2=重启 / 3=停止 / 0=返回)" "1")"
@@ -1749,8 +2353,8 @@ show_menu() {
                     3) systemctl stop "$SERVICE_NAME" && ok "已停止服务" ;;
                 esac
                 ;;
-            10) journalctl -u "$SERVICE_NAME" -f -n 50 || true ;;
-            11) do_self_update ;;
+            11) journalctl -u "$SERVICE_NAME" -f -n 50 || true ;;
+            12) do_self_update ;;
             0|"") break ;;
             *) warn "无效选项: ${sel}" ;;
         esac
@@ -1775,6 +2379,7 @@ tsubasa 一键安装 / 升级 / 卸载脚本 (tsubasa_wiki v${SCRIPT_VERSION})
   link          导出 yamabiko 订阅链接 (tsubasa://) 与配置
   mode [模式]   一键切换部署预设模式（quic | multiport，免重装）
   ip [模式]     一键切换 IP 协议模式（ipv4 | dual | ipv6，免重装）
+  tune [档位]   Linux 网络内核一键调优（auto | high | lite | nic | status | reset）
   peers         管理多用户隔离 (peers.toml)
   logs          实时查看 systemd 运行日志
   self-update   更新管理脚本自身
@@ -1785,14 +2390,17 @@ tsubasa 一键安装 / 升级 / 卸载脚本 (tsubasa_wiki v${SCRIPT_VERSION})
   --mode <quic|multiport>   预设模式: quic (默认443伪装) 或 multiport (15300-15307多端口)
   --ip-mode <ipv4|dual|ipv6> IP 协议模式: ipv4 (推荐纯v4) | dual (双栈) | ipv6 (IPv6优先接入)
   --port <端口|端口段>       指定监听端口，如 443 或 15300-15307
-  --sni <域名[:端口]>        指定 QUIC 伪装回落站点（默认 www.fastly.com:443）
+  --sni <auto|域名[:端口]>   QUIC 伪装回落站点（默认 auto 动态适配，或填 www.fastly.com:443）
   --password <密码>          自定义连接密码（默认自动生成强随机密码）
   --host <IP|域名>           指定生成订阅链接时使用的公网地址
-  --max-rate <速率>          设置 VPS 端口带宽上限，如 200M / 500M / 1G
+  --max-rate <速率>          设置 VPS 端口带宽上限，如 180M / 500M / 1G
+  --conn-window <大小>       设置单客户端 streams 流控窗口上限（默认 64M，高 BDP 大内存可设 128M）
+  --tune <auto|high|lite|skip> 内核网络调优档位（默认 auto 按内存自适应 + 安全加固，high=64MB 满血）
   --ipv6 <auto|on|off>      兼容旧参数（等价于 --ip-mode dual / ipv4）
   --c2c                     开启客户端内网互访 (client-to-client)
-  --version <版本号>         指定安装或升级的版本号（如 v313.05）
+  --version <版本号>         指定安装或升级的版本号（如 v313.43）
   --mirror <URL>            GitHub 加速代理前缀（也可通过 GH_PROXY 环境变量设置）
+  --skip-verify             跳过 SHA256SUMS 强校验（不推荐，仅调试使用）
   --keep-config             卸载时保留 /etc/tsubasa 配置目录
   -h, --help                显示此帮助信息
 
@@ -1800,6 +2408,7 @@ tsubasa 一键安装 / 升级 / 卸载脚本 (tsubasa_wiki v${SCRIPT_VERSION})
   一键安装:   bash <(curl -fsSL ${WIKI_RAW_URL}) install
   全自动安装: bash <(curl -fsSL ${WIKI_RAW_URL}) install -y
   切换模式:   tsubasa mode multiport   (或 tsubasa mode quic)
+  网络调优:   bash <(curl -fsSL ${WIKI_RAW_URL}) tune
   一键升级:   bash <(curl -fsSL ${WIKI_RAW_URL}) upgrade
   一键卸载:   bash <(curl -fsSL ${WIKI_RAW_URL}) uninstall -y
 EOF
@@ -1808,7 +2417,7 @@ EOF
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            install|upgrade|update|uninstall|remove|status|link|mode|ip|peers|logs|self-update|menu)
+            install|upgrade|update|uninstall|remove|status|link|mode|ip|tune|sysctl|peers|logs|self-update|menu)
                 ACTION="$1"
                 shift
                 if [[ "$ACTION" == "ip" && $# -gt 0 && "$1" =~ ^(ipv4|dual|ipv6)$ ]]; then
@@ -1817,10 +2426,14 @@ parse_args() {
                 elif [[ "$ACTION" == "mode" && $# -gt 0 && "$1" =~ ^(quic|multiport)$ ]]; then
                     ACTION_ARG="$1"
                     shift
+                elif [[ ( "$ACTION" == "tune" || "$ACTION" == "sysctl" ) && $# -gt 0 && "$1" =~ ^(auto|high|64m|full|lite|8m|basic|nic|status|reset)$ ]]; then
+                    ACTION_ARG="$1"
+                    shift
                 fi
                 ;;
             -y|--yes)        AUTO_YES=1; shift ;;
             --keep-config)   KEEP_CONFIG=1; shift ;;
+            --skip-verify)   SKIP_VERIFY=1; shift ;;
             --c2c)           OPT_C2C=1; shift ;;
             --mode)          OPT_MODE="${2:?--mode 需要参数}"; shift 2 ;;
             --ip-mode)       OPT_IP_MODE="${2:?--ip-mode 需要参数}"; shift 2 ;;
@@ -1829,9 +2442,11 @@ parse_args() {
             --password)      OPT_PASSWORD="${2:?--password 需要参数}"; shift 2 ;;
             --host)          OPT_HOST="${2:?--host 需要参数}"; shift 2 ;;
             --max-rate)      OPT_MAX_RATE="${2:?--max-rate 需要参数}"; shift 2 ;;
+            --conn-window)   OPT_CONN_WINDOW="${2:?--conn-window 需要参数}"; shift 2 ;;
+            --tune)          OPT_TUNE="${2:?--tune 需要参数}"; shift 2 ;;
             --ipv6)          OPT_IPV6="${2:?--ipv6 需要参数}"; shift 2 ;;
             --version)       OPT_VERSION="${2:?--version 需要参数}"; shift 2 ;;
-            --mirror)        GH_PROXY="${2:?--mirror 需要参数}"; shift 2 ;;
+            --mirror)        GH_PROXY="${2:?--mirror 需要参数}"; validate_url_prefix "$GH_PROXY" || die "无效的 --mirror URL 前缀: ${GH_PROXY}"; shift 2 ;;
             -h|--help)       print_help; exit 0 ;;
             *)               die "未知参数: $1（使用 --help 查看用法）" ;;
         esac
@@ -1848,6 +2463,7 @@ main() {
         link)             show_links ;;
         mode)             switch_preset_mode "$ACTION_ARG" ;;
         ip)               switch_ip_mode "$ACTION_ARG" ;;
+        tune|sysctl)      do_tune "$ACTION_ARG" ;;
         peers)            manage_peers ;;
         logs)             require_root; journalctl -u "$SERVICE_NAME" -f -n 50 ;;
         self-update)      do_self_update ;;

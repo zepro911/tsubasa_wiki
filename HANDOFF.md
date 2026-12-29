@@ -1,8 +1,8 @@
 # tsubasa_wiki 项目交接文档
 
-**更新时间**：2026-12-27  
-**当前脚本版本**：`v1.2.0`  
-**对应上游内核**：[AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)（已验证最新 Release `v313.05`，Wire Protocol 2）
+**更新时间**：2026-12-29  
+**当前脚本版本**：`v1.3.0`  
+**对应上游内核**：[AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)（已对照最新 Release `v313.43` 源码深度优化，Wire Protocol 2）
 
 ---
 
@@ -33,7 +33,8 @@
 | `dc42374` | `v1.0.0` | 初版交付：一键安装（最佳性能预设）、一键升级（SHA256 校验 + `-check` 预检 + 回滚 + 无感热重载）、一键卸载、多用户 `peers.toml` 管理、交互面板及中文 Wiki。 |
 | `dd26ab5` | `v1.0.1` | 根据真实 VPS 部署日志修复两处问题：① 颜色变量改为 Bash ANSI-C 转义 `$'\033[...'`，消除 heredoc 与 `%s` 中的 `\033` 字面量乱码；② 新增 `read_env_password()` 安全读取密码，修复 `source /etc/tsubasa/tun.env` 时因无引号 `TSUBASA_FLAGS=-config /etc/tsubasa/exit.toml` 触发 `Permission denied` 报错。 |
 | `b465986` | `v1.1.0` | 新增 **IP 协议模式选择**（`ipv4` / `dual` / `ipv6`，默认改为 `ipv4`）与免重装一键切换命令 `tsubasa ip`；通过 systemd drop-in 进程级屏蔽 IPv6 解决纯 Go 二进制强制优先走 IPv6 的问题。 |
-| `v1.2.0` | `v1.2.0` | ① 修复安装向导与 `tsubasa ip` 中 IP 协议模式（及预设/站点）输入提示仅显示数字编号的问题，改用高亮 `printf` 菜单并在提示行直接标注编号含义与增加非法输入重选；② 新增免重装一键切换部署预设模式命令 `tsubasa mode [quic\|multiport]` 及交互菜单项（自动保留原密码、IP 模式、`peers.toml` 与限速配置，先 `-check` 验证临时配置再原子替换）；③ 修复 `detect_public_ipv6()` 在 `set -e` 下可能返回非零退出码及 `is_interactive()` 的 `/dev/tty` 探测逻辑。 |
+| `4f8a1ed` | `v1.2.0` | ① 修复安装向导与 `tsubasa ip` 中 IP 协议模式（及预设/站点）输入提示仅显示数字编号的问题，改用高亮 `printf` 菜单并在提示行直接标注编号含义与增加非法输入重选；② 新增免重装一键切换部署预设模式命令 `tsubasa mode [quic\|multiport]` 及交互菜单项（自动保留原密码、IP 模式、`peers.toml` 与限速配置，先 `-check` 验证临时配置再原子替换）；③ 修复 `detect_public_ipv6()` 在 `set -e` 下可能返回非零退出码及 `is_interactive()` 的 `/dev/tty` 探测逻辑。 |
+| `v1.3.0` | `v1.3.0` | 对照上游 `v313.43` 源码完成网络极限调优与安全加固：① 全面升级 `/etc/sysctl.d/99-tsubasa.conf`（64MB/内存自适应 TCP/UDP 缓冲、`tcp_slow_start_after_idle=0`、`tcp_fastopen=3`、`netdev_budget`/`somaxconn`、内存自适应 `nf_conntrack` 扩容与短超时回收、`ip_local_port_range=32768 65535` 严格避让 `10000-32767` 逃逸端口池、IPv6 `accept_ra=2` 防 SLAAC 断网）；② 新增现役出口网卡即时调优（`tc qdisc replace ... root fq` 免重启生效 + `ethtool -K` 启用 UDP GSO/GRO 卸载）与 systemd `perf.conf` drop-in（自适应 `Nice=-10` + `ExecStartPre=-/usr/local/bin/tsubasa tune nic`）；③ 专门安全加固：移除高危 `route_localnet=1`（防 CVE-2020-8558）、增加 `tcp_syncookies`/禁 ICMP 重定向与源路由、修复 `save_meta()` 单引号转义防注入、增加参数白名单校验、SHA256 校验改为 Fail-Closed、`exit.toml` 权限收紧为 `640`；④ 新增 SSH 独立入口 `tsubasa tune [auto\|high\|lite\|nic\|status\|reset]`、QUIC 动态多站点 SNI（默认留空 `look-site`）与 `--conn-window` 支持。 |
 
 ---
 
@@ -46,10 +47,13 @@
 - **`transport = "auto"`**：同时监听 UDP 与 Fake-TCP（`tsubasa-tun.service` 已含 `CAP_NET_ADMIN`、`CAP_NET_RAW`、`CAP_NET_BIND_SERVICE`）。
 - **`fec = true` + `gateway = true` + `multi = true` + `firewall = true`**：开启自适应 GF(256) 滑动窗口 FEC/HARQ、自动 NAT/Open-Cone NAT/nftables flowtable 加速及防陌生包洪泛。
 - **双模式预设**：
-  - `quic`（443 空闲时默认）：`:443` + `look = "quic"` + `look-site = "www.fastly.com:443"`（官方实测支持 HTTP/3 + 0-RTT 的真实回落站点；注意 `look = "quic"` 不能与 `obfs = true` 同时配置，否则 `cfg.Validate()` 报错）。
+  - `quic`（443 空闲时默认）：`:443` + `look = "quic"`，默认留空 `look-site`（适配 `v313.33+` 客户端动态 16 站点 SNI 轮换与 1 秒阻断逃逸），也支持固定回落站点如 `www.fastly.com:443`（注意 `look = "quic"` 不能与 `obfs = true` 同时配置，否则 `cfg.Validate()` 报错）。
   - `multiport`（443 被占用时自动推荐）：`:15300-15307`（最多 64 个端口）+ 自动加密混淆。
-- **控制接口与凭证隔离**：`control = "unix:/run/tsubasa-tun.sock"` 用于实时状态查询；连接密码独立存放在 `/etc/tsubasa/tun.env`（`chmod 600`），不写入 `exit.toml`，也不暴露在 `ps` 中。
-- **Linux 内核调优（`/etc/sysctl.d/99-tsubasa.conf`）**：`net.core.rmem_max = 8388608`、`wmem_max = 8388608`，避免 Linux 默认 208KB UDP 缓冲在高带宽突发下丢包；支持 BBR 时自动开启 `fq + bbr`。
+- **控制接口与凭证隔离**：`control = "unix:/run/tsubasa-tun.sock"` 用于实时状态查询；连接密码独立存放在 `/etc/tsubasa/tun.env`（`chmod 600`），不写入 `exit.toml`（`chmod 640`），也不暴露在 `ps` 中；`save_meta()` 严格单引号转义防 `source` 注入；SHA256 校验默认 Fail-Closed。
+- **Linux 内核与网卡全面调优 + 安全加固（`/etc/sysctl.d/99-tsubasa.conf` + `perf.conf`）**：
+  - 安装默认启用 `auto` 档（按总内存自适应缓冲上限：≥1.5GB 用 **64MB** `67108864`，768MB~1.5GB 用 **32MB**，<768MB 用 **16MB**，与 `cmd/tsubasa-tun/memory.go` 预留 1/4 内存给内核缓冲的设计对齐），并可通过 `tsubasa tune high` 强制 64MB 满血档或 `tsubasa tune lite` 切换 8MB 保守档。
+  - **关键源码对齐**：`tcp_slow_start_after_idle = 0`（加速 `streams` 复用连接）、`nf_conntrack` 按内存扩容与短超时回收（防 nftables/Open-NAT/flowtable 表满丢包）、`ip_local_port_range = 32768 65535`（严格避开 `relay/freeports.go` 的 `10000-32767` 空闲逃逸端口池）、现役网卡即时 `tc qdisc replace ... root fq` + `ethtool -K` 开启 UDP GSO/GRO（不改 Ring Size 避免网卡闪断），并由 `perf.conf` drop-in 持久化（含容器安全的 `Nice=-10` 降低 `pacer.go` 2ms 令牌桶调度抖动）。
+  - **安全红线**：刻意不启用 `net.ipv4.conf.all.route_localnet = 1`（防二层网络访问 `127.0.0.1` / CVE-2020-8558），并在 `tsubasa tune status` 中主动告警；启用 `tcp_syncookies = 1`、`tcp_rfc1337 = 1`、关闭 IPv4/IPv6 ICMP 重定向与源路由；启用 IPv6 转发前先写 `accept_ra = 2` 防 SLAAC 断网；检测 `/etc/sysctl.d/` 晚加载文件的覆盖冲突。
 
 ### 3.2 纯 IPv4 模式的底层实现（为什么不能改 `/etc/gai.conf`）
 - `AFK-in-RL/tsubasa` 官方发布版使用 `CGO_ENABLED=0` 静态编译，其纯 Go DNS 解析器**不读取 `/etc/gai.conf`**，在双栈 VPS 上硬编码按 RFC 6724 优先使用 IPv6。
@@ -87,6 +91,7 @@ tsubasa upgrade        # 一键升级最新官方内核（无感热重载）
 tsubasa self-update    # 更新 /usr/local/bin/tsubasa 脚本自身
 tsubasa mode           # 免重装切换部署预设模式（quic | multiport）
 tsubasa ip ipv4        # 免重装切换 IP 协议模式（ipv4 | dual | ipv6）
+tsubasa tune           # Linux 网络内核一键调优（auto | high | lite | status | reset）
 tsubasa link           # 导出 yamabiko 订阅链接与配置参考
 tsubasa status         # 查看版本、部署模式、IP 模式与在线统计
 tsubasa peers          # 多用户隔离管理（peers.toml 热重载）

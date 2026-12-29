@@ -31,15 +31,19 @@ multi     = true
 firewall  = true
 
 # QUIC / Chrome HTTP/3 伪装（用于生成 yamabiko 订阅链接；服务端本身同时兼容 obfs 与 look 客户端）
-# look-site 为真实支持 HTTP/3 + 0-RTT 的站点，主动探测者会被透明转发到该站点
+# v313.33+ 推荐留空 look-site（注释掉），自动跟随客户端多路径 16 个 HTTP/3 站点动态 SNI 与 1 秒阻断逃逸；
+# 如需固定单个真实回落站点，可取消下方 look-site 注释。
 look      = "quic"
-look-site = "www.fastly.com:443"
+# look-site = "www.fastly.com:443"
 
 # 本地控制接口（用于 tsubasa 管理菜单实时查看在线用户、连接数及无感热重载）
 control   = "unix:/run/tsubasa-tun.sock"
 
-# 可选：VPS 端口限速保护（如果服务商限制了端口带宽如 200M / 500M，取消注释可避免无谓冗余纠错）
-# max-rate = "500M"
+# 可选：VPS 端口限速保护（建议填服务商标称带宽的 90%，如 180M / 450M，避免撞硬限速丢包与冗余 FEC 浪费）
+# max-rate = "450M"
+
+# 可选：单客户端 streams 总流控窗口上限（默认 64M，长距离高速高 BDP 且大内存机器可适当上调如 128M）
+# conn-window = "128M"
 
 # 可选：允许同一服务器下的客户端通过隧道内网互访（默认关闭以隔离客户端）
 # client-to-client = true
